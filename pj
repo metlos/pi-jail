@@ -26,6 +26,9 @@ usage() {
 	echo "       pj open <ws/name> [args...] run the pi coding agent in the workspace's jail" >&2
 	echo "       pj debug <ws/name>          start a shell in the workspace's jail" >&2
 	echo "       pj exec <ws/name> <cmd...>  run a command in the workspace's jail (non-interactive)" >&2
+	echo "       pj prepare [-v <src>:<dst>[:opts]]... <cmd...>" >&2
+	echo "                                    run a command in a throwaway jail-boundary-free" >&2
+	echo "                                    container; only the given mounts, no jail context" >&2
 	echo "       pj inject                   list the tool recipes in ~/.config/pi-jail/recipes" >&2
 	echo "       pj inject <name> [args...]  run a tool recipe at the project root" >&2
 	echo "         --verify <ws/name>         export PI_JAIL_VERIFY_WS=<ws/name> for the recipe" >&2
@@ -507,6 +510,35 @@ cmd_exec() {
 	PI_JAIL_INTERACTIVE= run_jail "$name" "$@"
 }
 
+# Ephemeral preparation runner: a throwaway container with only the mounts
+# the caller gives. Unlike run_jail there is no workspace, no repo, no jail
+# home, and no config (jail.env, models.json, mcp.json) - and no host
+# loopback mapping: a prepare container fetches from the network but must
+# not reach host-loopback services. Runs from anywhere; adopter of host
+# state, not of a project.
+cmd_prepare() {
+	[ $# -ge 1 ] || usage
+	local spec
+	declare -a mounts=()
+	while [ "${1:-}" = "-v" ] || [ "${1:-}" = "--volume" ]; do
+		[ $# -ge 2 ] || usage
+		spec=$2
+		# Relative srcs resolve against the invocation dir, like cmd_config.
+		case ${spec%%:*} in
+		/*) ;;
+		*) spec="$inv/${spec%%:*}:${spec#*:}" ;;
+		esac
+		check_specs "$spec"
+		mounts+=("-v" "$spec")
+		shift 2
+	done
+	[ $# -ge 1 ] || usage
+	# No jail home is mounted: the image's /home is root-owned, so the
+	# entrypoint seeding (and tool caches) need a writable throwaway HOME.
+	podman run --rm --userns=keep-id ${mounts[@]+"${mounts[@]}"} \
+		--env HOME=/tmp pi-jail:latest "$@"
+}
+
 # Tool-adoption recipes: host-side scripts from the user's recipe dir that
 # adopt a host tool into a project (config, mounts, verification). The recipe
 # runs at the project root and calls pj itself; --verify only selects the
@@ -690,6 +722,7 @@ drop) shift; cmd_drop "$@" ;;
 config) shift; cmd_config "$@" ;;
 open) shift; [ $# -ge 1 ] || usage; cmd_open "$@" ;;
 exec) shift; cmd_exec "$@" ;;
+prepare) shift; cmd_prepare "$@" ;;
 inject) shift; cmd_inject "$@" ;;
 debug) shift; [ $# -eq 1 ] || usage; cmd_debug "$@" ;;
 *) usage ;;

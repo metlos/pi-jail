@@ -63,6 +63,9 @@ workspace, and from `ws/`, `pj open mytask` resolves the same as from the root.
 - `pj debug <name>` - start a shell in the workspace's jail
 - `pj exec <name> <cmd> [args...]` - run a single command in the workspace's jail, non-interactively (same mounts and
   environment as `pj open`)
+- `pj prepare [-v <src>:<dst>[:opts]]... <cmd> [args...]` - run a command in a throwaway container outside any project:
+  only the given mounts, no jail context (no workspace, repo, jail home, or config files), no host-loopback mapping;
+  used by recipes to prepare shared host-side tool stores
 - `pj inject` - list the tool recipes in the user's recipe directory
 - `pj inject <name> [args...]` - run a tool recipe (see [Tool recipes](#tool-recipes)); `--verify <name>` additionally
   verifies the adoption in a workspace's jail (`pj inject go --verify mytask`)
@@ -199,7 +202,29 @@ verification keeps the written config and prints how to diagnose it (`pj config`
 Recipes are ordinary host executables called with no arguments beyond what `pj inject` passes: read one before running
 it, and prefer recipes you audited. The shipped `go` recipe mounts one verified host GOROOT read-only at `/opt/go`,
 prepends `/opt/go/bin` to the jail `PATH`, sets `GOTOOLCHAIN=local`, refuses mutable version-manager aliases, and asks
-before writing.
+before writing. The shipped `golangci-lint` recipe mounts the realpath-resolved host binary read-only at
+`/opt/golangci-lint/golangci-lint` and prepends `/opt/golangci-lint` to the jail `PATH` (the image's default PATH does
+not cover `/usr/local/bin`), requires the `go` recipe first (the linter drives the adopted `/opt/go` for package
+loading), refuses mutable version-manager aliases and non-static binaries, and asks before writing.
+
+Some tools cannot be adopted from the host at all - Python tools like yamllint are bound to their interpreter's
+site-packages, so a host binary mount would not run in the jail. The shipped `yamllint` recipe instead prepares a
+self-contained shared store once (`uv tool install` with a uv-managed Python interpreter, via `pj prepare`) under
+`~/.local/share/pi-jail/tools/yamllint`, then every project mounts that store read-only at the fixed path
+`/opt/yamllint` (the absolute shebangs inside it resolve because the path never changes). The store is independent of
+any single jail and of the image's Python; upgrading means deleting the store and re-running the recipe.
+
+`pj prepare [-v <src>:<dst>[:opts]]... <cmd> [args...]` runs a command in a throwaway container with only the given
+mounts - no workspace, repo, jail home, or person configuration, and no host-loopback mapping (a prepare container
+fetches from the network but must not reach host-loopback services). It runs from anywhere, not just project roots;
+recipes use it to prepare shared host-side tool stores before adopting them per project. The container gets a throwaway
+`HOME=/tmp`: the image's own `/home` is root-owned, and prepare containers keep persistent state in their mounted
+stores, never in a home directory.
+
+It is useful whenever host-side state needs to be built with the jail image's tools (its `uv`, compilers, linkers)
+without belonging to any one project: bootstrapping a shared tool store that several projects then mount read-only,
+pre-building dependencies once instead of per project, or running one-off commands in the image outside a jail. It is
+not a way to run arbitrary workloads with jail privileges - it has fewer mounts and no jail credentials on purpose.
 
 ## Person configuration
 

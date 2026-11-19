@@ -1164,6 +1164,264 @@ check "go recipe refuses alias GOROOT" "1" "$?"
 check "go recipe alias failure names the path" "1" \
 	"$(grep -q "$T/go-alias" "$T/gorec.stdout" && echo 1 || echo 0)"
 
+# --- golangci-lint recipe: discovery, apply, verify ----------------------------
+# given: a fake host golangci-lint and a stubbed pj
+# when: recipes/golangci-lint.sh runs
+# then: it requires go adoption, resolves the real binary, prompts before
+# writing config, and verifies in-jail
+GL_BIN="$T/golangci-lint"
+cat >"$GL_BIN" <<EOF
+#!/bin/sh
+[ "\$*" = "version --short" ] && printf '2.9.9\n'
+EOF
+chmod +x "$GL_BIN"
+mkrepo "$T/glrec"
+adopt "$T/glrec"
+GLREC="$T/glrec"
+mkdir -p "$GLREC/bin"
+ln -s "$(command -v grep)" "$GLREC/bin/grep"
+cat >"$GLREC/bin/file" <<EOF
+#!/bin/sh
+# fake binaries are scripts; report them as static so the recipe accepts them
+printf 'ELF 64-bit LSB executable, statically linked\n'
+EOF
+chmod +x "$GLREC/bin/file"
+cat >"$GLREC/bin/pj" <<EOF
+#!/bin/sh
+case "\$1" in
+config) printf 'pj config called with: %s\n' "\$*" ;;
+exec) printf 'pj exec called with: %s\n' "\$2" ;;
+esac
+EOF
+chmod +x "$GLREC/bin/pj"
+gl_recipe() { # gl_recipe -- runs the golangci-lint recipe at the project root
+	( cd "$GLREC" && PATH="$GLREC/bin:$(dirname "$GL_BIN"):$PATH" \
+		"$OLDPWD/recipes/golangci-lint.sh" )
+}
+# no golangci-lint on the host PATH: fail, point at the install docs
+( cd "$GLREC" && PATH="$GLREC/bin:$PATH" \
+	"$OLDPWD/recipes/golangci-lint.sh" ) </dev/null >"$T/glrec.stdout" 2>&1
+check "gl recipe fails without host tool" "1" "$?"
+check "gl recipe failure names the tool" "1" "$(grep -c 'golangci-lint' "$T/glrec.stdout")"
+# go not adopted yet: refuse, name the prerequisite recipe
+PATH="$GLREC/bin:$(dirname "$GL_BIN"):$PATH" gl_recipe </dev/null >"$T/glrec.stdout" 2>&1
+check "gl recipe requires go adoption" "1" "$?"
+check "gl recipe names the go recipe" "1" "$(grep -c 'pj inject go' "$T/glrec.stdout")"
+# adopted: proceeds, prompts, and writes the config via pj
+printf '[volumes]\n%s:/opt/go:ro\n' "$GOROOT_FAKE" >"$GLREC/pi-jail.conf"
+gl_recipe </dev/null >"$T/glrec.stdout" 2>&1
+check "gl recipe prompts before writing" "1" "$(grep -c 'Adopt' "$T/glrec.stdout")"
+check "gl recipe declined writes no config" "0" "$(grep -c 'pj config' "$T/glrec.stdout")"
+# declined: clean exit
+check "gl recipe declined exits 0" "0" "$?"
+gl_recipe <<<"y" >"$T/glrec.stdout" 2>&1
+check "gl recipe accepted calls pj config add" "1" \
+	"$(grep -q "pj config called with: config add -v $GL_BIN:/opt/golangci-lint/golangci-lint:ro,z -p /opt/golangci-lint" \
+		"$T/glrec.stdout" && echo 1 || echo 0)"
+# already adopted: idempotent rerun, no second write
+printf '[volumes]\n%s:/opt/go:ro\n%s:/opt/golangci-lint/golangci-lint:ro,z\n' "$GOROOT_FAKE" "$GL_BIN" \
+	>"$GLREC/pi-jail.conf"
+gl_recipe <<<"y" >"$T/glrec.stdout" 2>&1
+check "gl recipe rerun exits 0" "0" "$?"
+check "gl recipe rerun skips config write" "0" "$(grep -c 'pj config' "$T/glrec.stdout")"
+# verification: PI_JAIL_VERIFY_WS drives pj exec in the jail
+( cd "$GLREC" && PATH="$GLREC/bin:$(dirname "$GL_BIN"):$PATH" \
+	PI_JAIL_VERIFY_WS=ws/foo "$OLDPWD/recipes/golangci-lint.sh" ) <<<"y" >"$T/glrec.stdout" 2>&1
+check "gl recipe verifies via pj exec" "1" \
+	"$(grep -q 'pj exec called with: ws/foo' "$T/glrec.stdout" && echo 1 || echo 0)"
+# symlinked tool: resolves to the real binary before adopting
+printf '[volumes]\n%s:/opt/go:ro\n' "$GOROOT_FAKE" >"$GLREC/pi-jail.conf"
+mkdir -p "$T/gl-alias-bin"
+ln -s "$GL_BIN" "$T/gl-alias-bin/golangci-lint"
+( cd "$GLREC" && PATH="$GLREC/bin:$T/gl-alias-bin:$PATH" \
+	"$OLDPWD/recipes/golangci-lint.sh" ) <<<"y" >"$T/glrec.stdout" 2>&1
+check "gl recipe resolves symlink to real binary" "1" \
+	"$(grep -q "config add -v $GL_BIN:/opt/golangci-lint/golangci-lint:ro,z" "$T/glrec.stdout" && echo 1 || echo 0)"
+# mutable version-manager alias: refuse, name the path
+mkdir -p "$T/gl-mutable/current/bin"
+GL_MUTABLE="$T/gl-mutable/current/bin/golangci-lint"
+cp "$GL_BIN" "$GL_MUTABLE"
+chmod +x "$GL_MUTABLE"
+mkdir -p "$T/gl-mutable-bin"
+ln -s "$GL_MUTABLE" "$T/gl-mutable-bin/golangci-lint"
+( cd "$GLREC" && PATH="$GLREC/bin:$T/gl-mutable-bin:$PATH" \
+	"$OLDPWD/recipes/golangci-lint.sh" ) <<<"y" >"$T/glrec.stdout" 2>&1
+check "gl recipe refuses mutable alias" "1" "$?"
+check "gl recipe mutable failure names the path" "1" \
+	"$(grep -q "$GL_MUTABLE" "$T/glrec.stdout" && echo 1 || echo 0)"
+# dynamically linked binary: refuse (the jail image may lack its libc)
+mkdir -p "$T/gl-dyn-tool" "$T/gl-dyn-bin"
+cat >"$T/gl-dyn-tool/golangci-lint" <<'EOF'
+#!/bin/sh
+printf '2.9.9\n'
+EOF
+chmod +x "$T/gl-dyn-tool/golangci-lint"
+printf 'ELF 64-bit LSB executable, dynamically linked' >"$T/gl-dyn-file"
+cat >"$T/gl-dyn-bin/file" <<EOF
+#!/bin/sh
+[ "\$2" = "$T/gl-dyn-tool/golangci-lint" ] && cat "$T/gl-dyn-file" && exit 0
+exit 1
+EOF
+chmod +x "$T/gl-dyn-bin/file"
+( cd "$GLREC" && PATH="$T/gl-dyn-bin:$GLREC/bin:$T/gl-dyn-tool:$PATH" \
+	"$OLDPWD/recipes/golangci-lint.sh" ) <<<"y" >"$T/glrec.stdout" 2>&1
+check "gl recipe refuses dynamic binary" "1" "$?"
+check "gl recipe dynamic failure names the binary" "1" \
+	"$(grep -q "$T/gl-dyn-tool/golangci-lint" "$T/glrec.stdout" && echo 1 || echo 0)"
+
+# --- pj prepare: ephemeral container outside any project ----------------------
+# given: a stubbed podman and no adopted project root
+# when: pj prepare runs a command with user mounts
+# then: it runs a throwaway container with only the given mounts, no jail
+# context (workspace, env-file, models.json, loopback mapping), no -it
+out="$T/prep.out"
+mkdir -p "$T/prep/src"
+PREP="$T/prep"
+prep_pj() { # prep_pj -- runs pj prepare from outside any project root
+	( cd "$T" && HOME="$PREP/home" XDG_CONFIG_HOME="$PREP/cfg" PATH="$PREP/bin:$PATH" \
+		"$P" prepare "${@}" )
+}
+mkdir -p "$PREP/home" "$PREP/cfg/pi-jail" "$PREP/bin"
+for f in jail.env models.json settings.json mcp.json; do : >"$PREP/cfg/pi-jail/$f"; done
+cat >"$PREP/bin/podman" <<EOF
+#!/bin/sh
+printf '%s\n' "\$@" >>"$out"
+EOF
+chmod +x "$PREP/bin/podman"
+prep_pj -v "$PREP/src:/opt/x:z" env FOO=bar uv tool install yamllint >/dev/null 2>&1
+check "prepare runs podman" "1" "$([ -s "$out" ] && echo 1 || echo 0)"
+check "prepare has no -it flags" "0" "$(grep -cE '^-(i|t)+$' "$out")"
+check "prepare sets --rm" "1" "$(grep -c '^--rm$' "$out")"
+check "prepare sets --userns=keep-id" "1" "$(grep -c '^--userns=keep-id$' "$out")"
+check "prepare gives the container a throwaway HOME" "1" "$(grep -c '^HOME=/tmp$' "$out")"
+check "prepare mounts only the given volume" "1" "$([ "$(vols "$out" | wc -l)" -eq 1 ] && echo 1 || echo 0)"
+check "prepare mounts the given spec" "$PREP/src:/opt/x:z" "$(vols "$out")"
+check "prepare runs the image" "1" "$(grep -c '^pi-jail:latest$' "$out")"
+check "prepare passes the command through" "env
+FOO=bar
+uv
+tool
+install
+yamllint" \
+	"$(grep -A6 '^pi-jail:latest$' "$out" | tail -6)"
+check "prepare maps no host loopback" "0" \
+	"$(grep -cE 'pasta|169\.254\.1\.3|host\.containers\.internal' "$out")"
+check "prepare passes no env-file" "0" "$(grep -c '^--env-file$' "$out")"
+check "prepare mounts no jail home" "0" "$(grep -c ':/home' "$out")"
+: >"$out"
+prep_pj -v "/no-such-src:/opt/x" true >/dev/null 2>&1
+check "prepare fails on missing source" "1" "$?"
+check "prepare missing source names the path" "1" "$(prep_pj -v "/no-such-src:/opt/x" true 2>&1 >/dev/null | grep -c 'no-such-src')"
+check "prepare accepts zero mounts" "0" \
+	"$(prep_pj true >/dev/null 2>&1; echo $?)"
+check "prepare without a command is usage error" "2" "$(prep_pj -v "$PREP/src:/opt/x:z" >/dev/null 2>&1; echo $?)"
+# given: a caller that pre-creates its store directory (like the yamllint recipe)
+# when: pj prepare mounts it
+# then: validation passes and podman runs with the mount
+mkdir -p "$PREP/store"
+: >"$out"
+( cd "$T" && HOME="$PREP/home" XDG_CONFIG_HOME="$PREP/cfg" PATH="$PREP/bin:$PATH" \
+	"$P" prepare -v "$PREP/store:/opt/store:z" true ) >/dev/null 2>&1
+check "prepare accepts caller-created source dir" "0" "$?"
+check "prepare ran podman with the store mount" "$PREP/store:/opt/store:z" "$(vols "$out")"
+# given: a path that does not exist and is not created
+# when: pj prepare mounts it
+# then: it fails before podman without creating root-owned junk
+: >"$out"
+( cd "$T" && HOME="$PREP/home" XDG_CONFIG_HOME="$PREP/cfg" PATH="$PREP/bin:$PATH" \
+	"$P" prepare -v "$PREP/nosuch:/opt/nosuch" true ) >/dev/null 2>&1
+check "prepare rejects missing source" "1" "$?"
+check "prepare missing source runs no podman" "0" "$([ -s "$out" ] && echo 1 || echo 0)"
+
+# --- yamllint recipe: shared store prepare + adopt ---------------------------
+# given: a shared tool store, a stubbed pj, and no host yamllint involvement
+# when: recipes/yamllint.sh runs
+# then: it prepares the store once via pj prepare, adopts via pj config add,
+# and verifies in-jail
+YL_HOME="$T/ylhome"
+mkdir -p "$YL_HOME"
+YL_STORE="$YL_HOME/.local/share/pi-jail/tools/yamllint"
+mkrepo "$T/ylrec"
+adopt "$T/ylrec"
+YLREC="$T/ylrec"
+mkdir -p "$YLREC/bin"
+cat >"$YLREC/bin/pj" <<EOF
+#!/bin/sh
+case "\$1" in
+prepare)
+	printf 'pj prepare called with: %s\n' "\$*"
+	# fake a successful install: create the venv launcher the recipe checks
+	# (bin/ holds only a jail-absolute symlink, dangling on the host)
+	case "\$*" in
+	*yamllint*) mkdir -p "$YL_STORE/tools/yamllint/bin" && printf '#!/bin/sh\n' \
+		>"$YL_STORE/tools/yamllint/bin/yamllint" && chmod +x "$YL_STORE/tools/yamllint/bin/yamllint" ;;
+	esac
+	;;
+config) printf 'pj config called with: %s\n' "\$*" ;;
+exec) printf 'pj exec called with: %s\n' "\$2" ;;
+esac
+EOF
+chmod +x "$YLREC/bin/pj"
+yl_recipe() { # yl_recipe -- runs the yamllint recipe at the project root
+	( cd "$YLREC" && HOME="$YL_HOME" PATH="$YLREC/bin:$PATH" \
+		"$OLDPWD/recipes/yamllint.sh" )
+}
+# store missing, prepare declined: clean exit, no pj calls
+yl_recipe </dev/null >"$T/ylrec.stdout" 2>&1
+check "yl recipe prepare-declined exits 0" "0" "$?"
+check "yl recipe prepare-declined calls nothing" "0" "$(grep -c 'pj ' "$T/ylrec.stdout")"
+# prepare accepted, adopt declined: prepare runs, no config written
+yl_recipe <<<"y" >"$T/ylrec.stdout" 2>&1
+check "yl recipe prepares the store" "1" \
+	"$(grep -q "pj prepare called with: prepare -v $YL_STORE:/opt/yamllint:z env UV_PYTHON_INSTALL_DIR=/opt/yamllint/python UV_TOOL_DIR=/opt/yamllint/tools UV_TOOL_BIN_DIR=/opt/yamllint/bin uv tool install yamllint" \
+		"$T/ylrec.stdout" && echo 1 || echo 0)"
+check "yl recipe prompts before writing" "1" "$(grep -c 'Adopt' "$T/ylrec.stdout")"
+check "yl recipe adopt-declined writes no config" "0" "$(grep -c 'pj config' "$T/ylrec.stdout")"
+check "yl recipe adopt-declined exits 0" "0" "$?"
+# store prepared now, adopt accepted: writes the adoption config via pj
+yl_recipe <<<"y" >"$T/ylrec.stdout" 2>&1
+check "yl recipe accepted calls pj config add" "1" \
+	"$(grep -q "pj config called with: config add -v $YL_STORE:/opt/yamllint:ro,z -p /opt/yamllint/bin" \
+		"$T/ylrec.stdout" && echo 1 || echo 0)"
+# already adopted: idempotent rerun, no second prepare or write
+printf '[volumes]\n%s:/opt/yamllint:ro,z\n' "$YL_STORE" >"$YLREC/pi-jail.conf"
+yl_recipe <<<"y" >"$T/ylrec.stdout" 2>&1
+check "yl recipe rerun exits 0" "0" "$?"
+check "yl recipe rerun skips prepare" "0" "$(grep -c 'pj prepare' "$T/ylrec.stdout")"
+check "yl recipe rerun skips config write" "0" "$(grep -c 'pj config' "$T/ylrec.stdout")"
+# verification: PI_JAIL_VERIFY_WS drives pj exec in the jail
+( cd "$YLREC" && HOME="$YL_HOME" PATH="$YLREC/bin:$PATH" \
+	PI_JAIL_VERIFY_WS=ws/foo "$OLDPWD/recipes/yamllint.sh" ) <<<"y" >"$T/ylrec.stdout" 2>&1
+check "yl recipe verifies via pj exec" "1" \
+	"$(grep -q 'pj exec called with: ws/foo' "$T/ylrec.stdout" && echo 1 || echo 0)"
+# end-to-end: the recipe must pre-create the store so the real pj prepare
+# (mount-source validation) accepts it on the first run
+mkdir -p "$YLREC/e2e-bin"
+cat >"$YLREC/e2e-bin/podman" <<EOF
+#!/bin/sh
+mkdir -p "$YL_STORE/tools/yamllint/bin"
+printf '#!/bin/sh\n' >"$YL_STORE/tools/yamllint/bin/yamllint"
+chmod +x "$YL_STORE/tools/yamllint/bin/yamllint"
+EOF
+chmod +x "$YLREC/e2e-bin/podman"
+cat >"$YLREC/e2e-bin/pj" <<EOF
+#!/bin/sh
+case "\$1" in
+prepare) exec "$P" "\$@" ;;
+config) printf 'pj config called with: %s\n' "\$*" ;;
+exec) printf 'pj exec called with: %s\n' "\$2" ;;
+esac
+EOF
+chmod +x "$YLREC/e2e-bin/pj"
+rm -rf "$YL_STORE"
+printf '[volumes]\n' >"$YLREC/pi-jail.conf"
+( cd "$YLREC" && HOME="$YL_HOME" PATH="$YLREC/e2e-bin:$PATH" \
+	"$OLDPWD/recipes/yamllint.sh" ) <<<"y
+y" >"$T/ylrec.stdout" 2>&1
+check "yl recipe e2e passes real prepare validation" "0" "$?"
+check "yl recipe e2e adopts via config add" "1" \
+	"$(grep -c 'pj config called with: config add -v' "$T/ylrec.stdout")"
+
 echo
 echo "passed: $pass, failed: $fail"
 [ "$fail" -eq 0 ]
