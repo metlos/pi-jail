@@ -1088,26 +1088,35 @@ for command in open debug; do
 	check "$command attaches -it" "1" "$(grep -c '^-it$' "$out")"
 done
 
-# --- go recipe: discovery, apply, verify --------------------------------------
-# given: a fake host Go installation and a stubbed pj
+# --- go recipe: discovery, selection, apply, verify ----------------------------
+# given: fake host Go installations and a stubbed pj
 # when: recipes/go.sh runs
-# then: it discovers go, prompts before writing config, and verifies in-jail
-GOROOT_FAKE="$T/goroot"
-mkdir -p "$GOROOT_FAKE/bin" "$GOROOT_FAKE/pkg" "$GOROOT_FAKE/src"
-cat >"$GOROOT_FAKE/bin/go" <<EOF
+# then: it lists the installed toolchains, lets the user pick one, prompts
+# before writing config, and verifies in-jail. PI_JAIL_GO_ROOTS keeps the
+# candidate list hermetic (real host installs never leak into the menu).
+mk_go_stub() { # mk_go_stub DIR VERSION [GOROOT_TO_REPORT]
+	mkdir -p "$1/bin" "$1/pkg" "$1/src"
+	cat >"$1/bin/go" <<EOF
 #!/bin/sh
 case "\$*" in
-"env GOROOT") printf '%s\n' "$GOROOT_FAKE" ;;
-"env GOVERSION") printf 'go1.99.1\n' ;;
+"env GOROOT") printf '%s\n' "${3:-$1}" ;;
+"env GOVERSION") printf '$2\n' ;;
 "env GOHOSTOS") printf 'linux\n' ;;
 "env GOHOSTARCH") printf 'amd64\n' ;;
 esac
 EOF
-chmod +x "$GOROOT_FAKE/bin/go"
+	chmod +x "$1/bin/go"
+}
+GOROOT_FAKE="$T/goroot"
+mk_go_stub "$GOROOT_FAKE" go1.99.1
+GOROOT_OLD="$T/goroot-old"
+mk_go_stub "$GOROOT_OLD" go1.98.0
+GOROOT_NEW="$T/goroot-new"
+mk_go_stub "$GOROOT_NEW" go1.99.2
 mkrepo "$T/gorec"
 adopt "$T/gorec"
 GOREC="$T/gorec"
-mkdir -p "$GOREC/bin"
+mkdir -p "$GOREC/bin" "$T/gohome"
 ln -s "$(command -v grep)" "$GOREC/bin/grep"
 cat >"$GOREC/bin/pj" <<EOF
 #!/bin/sh
@@ -1117,35 +1126,60 @@ exec) printf 'pj exec called with: %s\n' "\$2" ;;
 esac
 EOF
 chmod +x "$GOREC/bin/pj"
-go_recipe() { # go_recipe -- runs the go recipe at the project root
-	( cd "$GOREC" && PATH="$GOREC/bin:$GOROOT_FAKE/bin" "$OLDPWD/recipes/go.sh" )
+# single candidate: the PATH toolchain only
+go_single() { # go_single [INPUT] -- runs the go recipe at the project root
+	( cd "$GOREC" && env HOME="$T/gohome" PATH="$GOREC/bin:$GOROOT_FAKE/bin:$PATH" \
+		PI_JAIL_GO_ROOTS="$T/nosuch" "$OLDPWD/recipes/go.sh" )
 }
-# no go on the host PATH: fail, point at the install docs
-( cd "$GOREC" && PATH="$GOREC/bin" "$OLDPWD/recipes/go.sh" ) \
+# two candidates: PATH toolchain + PI_JAIL_GO_ROOTS extras
+go_multi() { # go_multi [INPUT] -- runs the go recipe at the project root
+	( cd "$GOREC" && env HOME="$T/gohome" PATH="$GOREC/bin:$GOROOT_FAKE/bin:$PATH" \
+		PI_JAIL_GO_ROOTS="$GOROOT_NEW $GOROOT_OLD" "$OLDPWD/recipes/go.sh" )
+}
+# no toolchain found anywhere: fail, point at the install docs
+( cd "$GOREC" && env HOME="$T/gohome" PATH="$GOREC/bin:$PATH" \
+	PI_JAIL_GO_ROOTS="$T/nosuch" "$OLDPWD/recipes/go.sh" ) \
 	</dev/null >"$T/gorec.stdout" 2>&1
-check "go recipe fails without host go" "1" "$?"
-check "go recipe failure names go" "1" "$(grep -c 'go' "$T/gorec.stdout")"
-# declined prompt: clean exit, no config write
-go_recipe </dev/null >"$T/gorec.stdout" 2>&1
+check "go recipe fails without any go" "1" "$?"
+check "go recipe no-go failure names go" "1" "$(grep -c 'go' "$T/gorec.stdout")"
+# single candidate: no menu, straight to the write prompt
+go_single </dev/null >"$T/gorec.stdout" 2>&1
+check "go recipe single candidate needs no selection" "0" "$?"
+check "go recipe single-candidate prompts before writing" "1" "$(grep -c 'Adopt' "$T/gorec.stdout")"
 check "go recipe declined exits 0" "0" "$?"
-check "go recipe prompts before writing" "1" "$(grep -c 'Adopt' "$T/gorec.stdout")"
 check "go recipe declined writes no config" "0" "$(grep -c 'pj config' "$T/gorec.stdout")"
-# accepted: writes the adoption config via pj
-go_recipe <<<"y" >"$T/gorec.stdout" 2>&1
-check "go recipe accepted calls pj config add" "1" \
-	"$(grep -q "pj config called with: config add -v $GOROOT_FAKE:/opt/go:ro -p /opt/go/bin -e GOTOOLCHAIN=local" \
+# multiple candidates: menu, newest preselected, numbered selection
+printf '\ny\n' | go_multi >"$T/gorec.stdout" 2>&1
+check "go recipe empty selection takes newest" "1" \
+	"$(grep -q "pj config called with: config add -v $GOROOT_NEW:/opt/go:ro -p /opt/go/bin -e GOTOOLCHAIN=local" \
 		"$T/gorec.stdout" && echo 1 || echo 0)"
-# already adopted: idempotent rerun, no second write
-printf '[volumes]\n%s:/opt/go:ro\n' "$GOROOT_FAKE" >"$GOREC/pi-jail.conf"
-go_recipe <<<"y" >"$T/gorec.stdout" 2>&1
+check "go recipe menu lists every candidate" "2" "$(grep -c '^ *[0-9]) go' "$T/gorec.stdout")"
+printf '2\ny\n' | go_multi >"$T/gorec.stdout" 2>&1
+check "go recipe numeric selection adopts the chosen toolchain" "1" \
+	"$(grep -q "pj config called with: config add -v $GOROOT_OLD:/opt/go:ro -p /opt/go/bin -e GOTOOLCHAIN=local" \
+		"$T/gorec.stdout" && echo 1 || echo 0)"
+go_multi <<<"3" >"$T/gorec.stdout" 2>&1
+check "go recipe out-of-range selection fails" "1" "$?"
+go_multi <<<"x" >"$T/gorec.stdout" 2>&1
+check "go recipe non-numeric selection fails" "1" "$?"
+# already adopted: idempotent rerun, no menu, no second write
+printf '[volumes]\n%s:/opt/go:ro\n' "$GOROOT_NEW" >"$GOREC/pi-jail.conf"
+go_multi <<<"y" >"$T/gorec.stdout" 2>&1
 check "go recipe rerun exits 0" "0" "$?"
 check "go recipe rerun skips config write" "0" "$(grep -c 'pj config' "$T/gorec.stdout")"
+# a different toolchain already mounted at /opt/go: refuse, hint at pj config
+printf '[volumes]\n%s:/opt/go:ro\n' "$GOROOT_OLD" >"$GOREC/pi-jail.conf"
+go_multi <<<"y" >"$T/gorec.stdout" 2>&1
+check "go recipe refuses second toolchain at /opt/go" "1" "$?"
+check "go recipe conflict names pj config" "1" "$(grep -c 'pj config' "$T/gorec.stdout")"
 # verification: PI_JAIL_VERIFY_WS drives pj exec in the jail
-( cd "$GOREC" && PATH="$GOREC/bin:$GOROOT_FAKE/bin" \
-	PI_JAIL_VERIFY_WS=ws/foo "$OLDPWD/recipes/go.sh" ) <<<"y" >"$T/gorec.stdout" 2>&1
+printf '[volumes]\n%s:/opt/go:ro\n' "$GOROOT_NEW" >"$GOREC/pi-jail.conf"
+( cd "$GOREC" && env HOME="$T/gohome" PATH="$GOREC/bin:$GOROOT_FAKE/bin:$PATH" \
+	PI_JAIL_GO_ROOTS="$GOROOT_NEW $GOROOT_OLD" \
+	PI_JAIL_VERIFY_WS=ws/foo "$OLDPWD/recipes/go.sh" ) <<<"" >"$T/gorec.stdout" 2>&1
 check "go recipe verifies via pj exec" "1" \
 	"$(grep -q 'pj exec called with: ws/foo' "$T/gorec.stdout" && echo 1 || echo 0)"
-# alias GOROOT (version-manager symlink): refuse, name the path
+# alias GOROOT (version-manager symlink): resolves to the immutable real path
 ln -s "$GOROOT_FAKE" "$T/go-alias"
 mkdir -p "$T/aliased-bin"
 cat >"$T/aliased-bin/go" <<EOF
@@ -1158,12 +1192,11 @@ case "\$*" in
 esac
 EOF
 chmod +x "$T/aliased-bin/go"
-( cd "$GOREC" && PATH="$GOREC/bin:$T/aliased-bin" \
-	"$OLDPWD/recipes/go.sh" ) <<<"y" >"$T/gorec.stdout" 2>&1
-check "go recipe refuses alias GOROOT" "1" "$?"
-check "go recipe alias failure names the path" "1" \
-	"$(grep -q "$T/go-alias" "$T/gorec.stdout" && echo 1 || echo 0)"
-
+( cd "$GOREC" && env HOME="$T/gohome" PATH="$GOREC/bin:$T/aliased-bin:$PATH" \
+	PI_JAIL_GO_ROOTS="$T/nosuch" "$OLDPWD/recipes/go.sh" ) <<<"y" \
+	>"$T/gorec.stdout" 2>&1
+check "go recipe resolves alias GOROOT to the real path" "1" \
+	"$(grep -q "config add -v $GOROOT_FAKE:/opt/go:ro" "$T/gorec.stdout" && echo 1 || echo 0)"
 # --- golangci-lint recipe: discovery, apply, verify ----------------------------
 # given: a fake host golangci-lint and a stubbed pj
 # when: recipes/golangci-lint.sh runs
