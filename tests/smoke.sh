@@ -1107,12 +1107,13 @@ esac
 EOF
 	chmod +x "$1/bin/go"
 }
-GOROOT_FAKE="$T/goroot"
-mk_go_stub "$GOROOT_FAKE" go1.99.1
 GOROOT_OLD="$T/goroot-old"
 mk_go_stub "$GOROOT_OLD" go1.98.0
 GOROOT_NEW="$T/goroot-new"
 mk_go_stub "$GOROOT_NEW" go1.99.2
+GOROOT_FAKE="$T/goroot"
+# the PATH toolchain IS goroot-new reached another way: the recipe must dedupe it
+mk_go_stub "$GOROOT_FAKE" go1.99.2 "$GOROOT_NEW"
 mkrepo "$T/gorec"
 adopt "$T/gorec"
 GOREC="$T/gorec"
@@ -1181,6 +1182,7 @@ check "go recipe verifies via pj exec" "1" \
 	"$(grep -q 'pj exec called with: ws/foo' "$T/gorec.stdout" && echo 1 || echo 0)"
 # alias GOROOT (version-manager symlink): resolves to the immutable real path
 ln -s "$GOROOT_FAKE" "$T/go-alias"
+rm -f "$GOREC/pi-jail.conf"
 mkdir -p "$T/aliased-bin"
 cat >"$T/aliased-bin/go" <<EOF
 #!/bin/sh

@@ -94,9 +94,26 @@ done
 entries=$(printf '%s' "$entries" | sort -t "$(printf '\t')" -k2,2 -rV)
 count=$(printf '%s' "$entries" | grep -c .)
 
-# Selection: with one candidate there is no menu; with several, a numbered
-# list preselecting the newest (empty Enter takes it).
-if [ "$count" -eq 1 ]; then
+# Idempotent rerun and conflict checks run before any menu: an already
+# adopted default (newest) toolchain, or a conflicting /opt/go mount,
+# needs no selection.
+default=$(printf '%s' "$entries" | head -1)
+goroot=$(printf '%s' "$default" | cut -f1)
+version=$(printf '%s' "$default" | cut -f2)
+adopted=
+if grep -q "^$goroot:/opt/go:ro$" pi-jail.conf 2>/dev/null; then
+	note "$version at $goroot is already adopted; nothing to do"
+	adopted=1
+elif grep -q ':/opt/go:ro' pi-jail.conf 2>/dev/null; then
+	die "a different toolchain is already mounted at /opt/go - remove its volume from pi-jail.conf first (pj config, [volumes])"
+fi
+
+# Selection: with one candidate (or an already adopted default) there is no
+# menu; with several, a numbered list preselecting the newest (empty Enter
+# takes it).
+if [ -n "$adopted" ]; then
+	choice=$default
+elif [ "$count" -eq 1 ]; then
 	choice=$(printf '%s' "$entries" | head -1)
 else
 	echo "Locally installed Go toolchains:"
@@ -114,29 +131,20 @@ fi
 goroot=$(printf '%s' "$choice" | cut -f1)
 version=$(printf '%s' "$choice" | cut -f2)
 
-# Idempotent rerun: this toolchain is already adopted.
-if grep -q "^$goroot:/opt/go:ro$" pi-jail.conf 2>/dev/null; then
-	note "$version at $goroot is already adopted; nothing to do"
-	exit 0
+if [ -z "$adopted" ]; then
+	echo
+	echo "Adopt $version at $goroot (mounted read-only at /opt/go, PATH prepended, GOTOOLCHAIN=local)?"
+	printf 'Write the project config? [y/N] '
+	read -r answer || answer=
+	case $answer in
+	y | Y | yes) ;;
+	*) note "declined; no config written" && exit 0 ;;
+	esac
+	if ! pj config add -v "$goroot:/opt/go:ro" -p /opt/go/bin -e GOTOOLCHAIN=local; then
+		die "pj config add failed; no config written"
+	fi
+	note "adopted $version: $goroot -> /opt/go (read-only)"
 fi
-# A different toolchain at /opt/go would be shadowed by a second mount;
-# switching means editing the config first.
-if grep -q ':/opt/go:ro' pi-jail.conf 2>/dev/null; then
-	die "a different toolchain is already mounted at /opt/go - remove its volume from pi-jail.conf first (pj config, [volumes])"
-fi
-
-echo
-echo "Adopt $version at $goroot (mounted read-only at /opt/go, PATH prepended, GOTOOLCHAIN=local)?"
-printf 'Write the project config? [y/N] '
-read -r answer || answer=
-case $answer in
-y | Y | yes) ;;
-*) note "declined; no config written" && exit 0 ;;
-esac
-if ! pj config add -v "$goroot:/opt/go:ro" -p /opt/go/bin -e GOTOOLCHAIN=local; then
-	die "pj config add failed; no config written"
-fi
-note "adopted $version: $goroot -> /opt/go (read-only)"
 
 # Verification (skip unless asked): resolve go in the jail, confirm it is the
 # adopted installation, and exercise compile+link+run past `go version`.
