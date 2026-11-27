@@ -214,6 +214,21 @@ self-contained shared store once (`uv tool install` with a uv-managed Python int
 `/opt/yamllint` (the absolute shebangs inside it resolve because the path never changes). The store is independent of
 any single jail and of the image's Python; upgrading means deleting the store and re-running the recipe.
 
+The shipped `nvim` recipe prepares an nvim + LuaJIT + LuaRocks toolchain the same way, for developing and testing neovim
+plugins inside the jail (the editor itself stays outside). Nothing is adopted from the host: `pj prepare --root` runs
+`dnf --installroot` at the jail image's Fedora into `~/.local/share/pi-jail/tools/nvim`, so versions and ABI match the
+image for the store's lifetime (frozen until deleted and re-run, like yamllint); luarocks is installed with
+`rpm --nodeps` because its packaged `gcc` requirement is pointless there - the image's own gcc builds rocks. Every
+project mounts the store read-only at `/opt/nvim`, plus one file outside it: nvim's lpeg dependency is a `DT_NEEDED`
+with an absolute path (`/usr/lib64/lua/5.1/lpeg.so`) that no environment variable can redirect, so the store's copy is
+mounted onto that exact path. All other relocation shims live in wrappers the store ships: `wrappers/nvim` carries its
+own `LD_LIBRARY_PATH` (a dedicated dir of symlinks to nvim's non-image libraries only - a whole `usr/lib64` would shadow
+the image's glibc for nvim's subprocesses), `VIMRUNTIME`, and the parser dir on `runtimepath` (tree-sitter lookup uses
+nvim's compiled-in absolute path); `wrappers/luarocks` runs the LuaRocks program under the store's lua with store paths
+and `--lua-dir` baked in (Fedora's packaged wrapper hardcodes `/usr` paths and drives PUC lua-5.1, not nvim's LuaJIT).
+The adoption adds `LUA_PATH`/`LUA_CPATH` pointing at `/home/.luarocks`, so `luarocks --local install <rock>` and
+`require` from nvim, luajit, and plugin tests just work; rocks stay per-project in the jail home.
+
 `pj prepare [-v <src>:<dst>[:opts]]... <cmd> [args...]` runs a command in a throwaway container with only the given
 mounts - no workspace, repo, jail home, or person configuration, and no host-loopback mapping (a prepare container
 fetches from the network but must not reach host-loopback services). It runs from anywhere, not just project roots;

@@ -1496,6 +1496,145 @@ check "yl recipe e2e passes real prepare validation" "0" "$?"
 check "yl recipe e2e adopts via config add" "1" \
 	"$(grep -c 'pj config called with: config add -v' "$T/ylrec.stdout")"
 
+# --- nvim recipe: dnf-installroot store via prepare --root --------------------
+# given: a shared tool store path, a stubbed pj that fakes the prepared store,
+# and no host nvim/lua involvement
+# when: recipes/nvim.sh runs
+# then: it prepares the store once via pj prepare --root (dnf installroot at
+# image versions, nodeps luarocks, wrappers, dedicated lib dir), adopts via
+# pj config add (store volume, lpeg file mount, rocks env, paths), and
+# verifies in-jail
+NV_HOME="$T/nvhome"
+mkdir -p "$NV_HOME"
+NV_STORE="$NV_HOME/.local/share/pi-jail/tools/nvim"
+mkrepo "$T/nvrec"
+adopt "$T/nvrec"
+NVREC="$T/nvrec"
+mkdir -p "$NVREC/bin"
+cat >"$NVREC/bin/pj" <<EOF
+#!/bin/sh
+case "\$1" in
+prepare)
+	printf 'pj prepare called with: %s\n' "\$*"
+	case "\$*" in
+	*--root*)
+		# fake a successful prepare: the wrappers the recipe checks for
+		mkdir -p "$NV_STORE/wrappers" "$NV_STORE/lib"
+		printf '#!/bin/sh\n' >"$NV_STORE/wrappers/nvim"
+		printf '#!/bin/sh\n' >"$NV_STORE/wrappers/luarocks"
+		chmod +x "$NV_STORE/wrappers/nvim" "$NV_STORE/wrappers/luarocks"
+		;;
+	esac
+	;;
+config) printf 'pj config called with: %s\n' "\$*" ;;
+exec) printf 'pj exec called with: %s\n' "\$2" ;;
+esac
+EOF
+chmod +x "$NVREC/bin/pj"
+nv_recipe() { # nv_recipe -- runs the nvim recipe at the project root
+	( cd "$NVREC" && HOME="$NV_HOME" PATH="$NVREC/bin:$PATH" \
+		"$OLDPWD/recipes/nvim.sh" )
+}
+# store missing, prepare declined: clean exit, no pj calls
+nv_recipe </dev/null >"$T/nvrec.stdout" 2>&1
+check "nv recipe prepare-declined exits 0" "0" "$?"
+check "nv recipe prepare-declined calls nothing" "0" "$(grep -c 'pj ' "$T/nvrec.stdout")"
+# prepare accepted, adopt declined: prepare --root runs, no config written
+nv_recipe <<<"y" >"$T/nvrec.stdout" 2>&1
+check "nv recipe prepares via prepare --root" "1" \
+	"$(grep -qF "pj prepare called with: prepare --root -v $NV_STORE:/opt/nvim:z sh -c" \
+		"$T/nvrec.stdout" && echo 1 || echo 0)"
+check "nv recipe prepare installs into the store root" "1" \
+	"$(grep -qF -- "--installroot=/opt/nvim" "$T/nvrec.stdout" && echo 1 || echo 0)"
+check "nv recipe prepare pre-creates the usr-merge layout" "1" \
+	"$(grep -qF "ln -sfn usr/lib64 /opt/nvim/lib64" "$T/nvrec.stdout" && echo 1 || echo 0)"
+check "nv recipe prepare installs the core packages" "1" \
+	"$(grep -qF "install neovim luajit luajit-devel lua" "$T/nvrec.stdout" && echo 1 || echo 0)"
+check "nv recipe prepare installs luarocks without its gcc dependency" "1" \
+	"$(grep -qF "rpm --root /opt/nvim" "$T/nvrec.stdout" && \
+		grep -qF -- "--nodeps" "$T/nvrec.stdout" && echo 1 || echo 0)"
+check "nv recipe prepare downloads luarocks via dnf download" "1" \
+	"$(grep -qF "download --destdir=/tmp luarocks" "$T/nvrec.stdout" && echo 1 || echo 0)"
+check "nv recipe payload has no undefined die calls" "0" \
+	"$(grep -cF 'die "' "$T/nvrec.stdout")"
+check "nv recipe prompts before writing" "1" "$(grep -c 'Adopt' "$T/nvrec.stdout")"
+check "nv recipe adopt-declined writes no config" "0" "$(grep -c 'pj config' "$T/nvrec.stdout")"
+check "nv recipe adopt-declined exits 0" "0" "$?"
+# a partial store (files, no wrappers) is wiped before preparing
+rm -rf "$NV_STORE"
+mkdir -p "$NV_STORE/junkdir"
+: >"$NV_STORE/junkfile"
+nv_recipe <<<"y
+y" >"$T/nvrec.stdout" 2>&1
+check "nv recipe wipes a partial store before preparing" "1" \
+	"$(grep -qF "Removing the partial store" "$T/nvrec.stdout" && echo 1 || echo 0)"
+check "nv recipe partial-store wipe removes stale contents" "0" \
+	"$([ -e "$NV_STORE/junkfile" ] && echo 1 || echo 0)"
+
+# store prepared now, adopt accepted: writes the adoption config via pj
+nv_recipe <<<"y" >"$T/nvrec.stdout" 2>&1
+check "nv recipe accepted calls pj config add" "1" \
+	"$(grep -qF "pj config called with: config add -v $NV_STORE:/opt/nvim:ro,z -v $NV_STORE/usr/lib64/lua/5.1/lpeg.so:/usr/lib64/lua/5.1/lpeg.so:ro,z -e LUA_PATH=/home/.luarocks/share/lua/5.1/?.lua;/home/.luarocks/share/lua/5.1/?/init.lua;; -e LUA_CPATH=/home/.luarocks/lib64/lua/5.1/?.so;; -p /opt/nvim/wrappers:/opt/nvim/usr/bin" \
+		"$T/nvrec.stdout" && echo 1 || echo 0)"
+# a different store already mounted at /opt/nvim: refuse, hint at pj config
+printf '[volumes]\n%s:/opt/nvim:ro,z\n' "$T/nv-other" >"$NVREC/pi-jail.conf"
+nv_recipe <<<"y" >"$T/nvrec.stdout" 2>&1
+check "nv recipe refuses a second store at /opt/nvim" "1" "$?"
+check "nv recipe conflict names pj config" "1" "$(grep -c 'pj config' "$T/nvrec.stdout")"
+# already adopted: idempotent rerun, no second prepare or write
+printf '[volumes]\n%s:/opt/nvim:ro,z\n[path-prepend]\n/opt/nvim/wrappers\n/opt/nvim/usr/bin\n[env]\nLUA_PATH=/home/.luarocks/share/lua/5.1/?.lua;/home/.luarocks/share/lua/5.1/?/init.lua;;\nLUA_CPATH=/home/.luarocks/lib64/lua/5.1/?.so;;\n' "$NV_STORE" >"$NVREC/pi-jail.conf"
+nv_recipe <<<"y" >"$T/nvrec.stdout" 2>&1
+check "nv recipe rerun exits 0" "0" "$?"
+check "nv recipe rerun skips prepare" "0" "$(grep -c 'pj prepare' "$T/nvrec.stdout")"
+check "nv recipe rerun skips config write" "0" "$(grep -c 'pj config' "$T/nvrec.stdout")"
+
+# a stale adoption config (volume present, drifted path or env sections)
+# must be refused with the exact repair command, not silently skipped
+printf '[volumes]\n%s:/opt/nvim:ro,z\n[path-prepend]\n/opt/nvim/bin\n' "$NV_STORE" >"$NVREC/pi-jail.conf"
+nv_recipe <<<"y" >"$T/nvrec.stdout" 2>&1
+check "nv recipe refuses a stale path section" "1" "$?"
+check "nv recipe stale-path failure names the repair command" "1" \
+	"$(grep -cF 'pj config set -p /opt/nvim/wrappers:/opt/nvim/usr/bin' "$T/nvrec.stdout")"
+printf '[volumes]\n%s:/opt/nvim:ro,z\n[path-prepend]\n/opt/nvim/wrappers\n/opt/nvim/usr/bin\n' "$NV_STORE" >"$NVREC/pi-jail.conf"
+nv_recipe <<<"y" >"$T/nvrec.stdout" 2>&1
+check "nv recipe refuses a stale env section" "1" "$?"
+check "nv recipe stale-env failure names the repair command" "1" \
+	"$(grep -c 'LUA_PATH=' "$T/nvrec.stdout")"
+# verification: PI_JAIL_VERIFY_WS drives pj exec in the jail
+printf '[volumes]\n%s:/opt/nvim:ro,z\n[path-prepend]\n/opt/nvim/wrappers\n/opt/nvim/usr/bin\n[env]\nLUA_PATH=/home/.luarocks/share/lua/5.1/?.lua;/home/.luarocks/share/lua/5.1/?/init.lua;;\nLUA_CPATH=/home/.luarocks/lib64/lua/5.1/?.so;;\n' "$NV_STORE" >"$NVREC/pi-jail.conf"
+( cd "$NVREC" && HOME="$NV_HOME" PATH="$NVREC/bin:$PATH" \
+	PI_JAIL_VERIFY_WS=ws/foo "$OLDPWD/recipes/nvim.sh" ) <<<"y" >"$T/nvrec.stdout" 2>&1
+check "nv recipe verifies via pj exec" "1" \
+	"$(grep -q 'pj exec called with: ws/foo' "$T/nvrec.stdout" && echo 1 || echo 0)"
+# end-to-end: the recipe must pre-create the store so the real pj prepare
+# (mount-source validation) accepts it, and --root must reach real podman
+mkdir -p "$NVREC/e2e-bin"
+cat >"$NVREC/e2e-bin/podman" <<EOF
+#!/bin/sh
+mkdir -p "$NV_STORE/wrappers" "$NV_STORE/lib"
+printf '#!/bin/sh\n' >"$NV_STORE/wrappers/nvim"
+printf '#!/bin/sh\n' >"$NV_STORE/wrappers/luarocks"
+chmod +x "$NV_STORE/wrappers/nvim" "$NV_STORE/wrappers/luarocks"
+EOF
+chmod +x "$NVREC/e2e-bin/podman"
+cat >"$NVREC/e2e-bin/pj" <<EOF
+#!/bin/sh
+case "\$1" in
+prepare) exec "$P" "\$@" ;;
+config) printf 'pj config called with: %s\n' "\$*" ;;
+exec) printf 'pj exec called with: %s\n' "\$2" ;;
+esac
+EOF
+chmod +x "$NVREC/e2e-bin/pj"
+rm -rf "$NV_STORE"
+printf '[volumes]\n' >"$NVREC/pi-jail.conf"
+( cd "$NVREC" && HOME="$NV_HOME" PATH="$NVREC/e2e-bin:$PATH" \
+	"$OLDPWD/recipes/nvim.sh" ) <<<"y
+y" >"$T/nvrec.stdout" 2>&1
+check "nv recipe e2e passes real prepare validation" "0" "$?"
+check "nv recipe e2e adopts via config add" "1" \
+	"$(grep -c 'pj config called with: config add -v' "$T/nvrec.stdout")"
+
 echo
 echo "passed: $pass, failed: $fail"
 [ "$fail" -eq 0 ]
