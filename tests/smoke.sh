@@ -1368,6 +1368,45 @@ check "prepare ran podman with the store mount" "$PREP/store:/opt/store:z" "$(vo
 check "prepare rejects missing source" "1" "$?"
 check "prepare missing source runs no podman" "0" "$([ -s "$out" ] && echo 1 || echo 0)"
 
+# --- pj prepare --root: container root for package managers -------------------
+# given: a stubbed podman
+# when: pj prepare --root runs a command
+# then: the container keeps every prepare property (throwaway HOME, only the
+# given mounts, no jail context, no loopback, no -it) but maps the default
+# user namespace instead of keep-id, so package managers (dnf --installroot)
+# can chown as root; container root still maps to the host user
+given_root_prepare() { # given_root_prepare ARGS... -- prepare with stubbed podman, capture output
+	: >"$out"
+	( cd "$T" && HOME="$PREP/home" XDG_CONFIG_HOME="$PREP/cfg" PATH="$PREP/bin:$PATH" \
+		"$P" prepare "$@" ) >/dev/null 2>&1
+}
+given_root_prepare --root -v "$PREP/store:/opt/store:z" true
+check "prepare --root succeeds" "0" "$?"
+check "prepare --root drops keep-id userns" "0" "$(grep -c '^--userns=keep-id$' "$out")"
+check "prepare --root sets --rm" "1" "$(grep -c '^--rm$' "$out")"
+check "prepare --root keeps throwaway HOME" "1" "$(grep -c '^HOME=/tmp$' "$out")"
+check "prepare --root mounts only the given volume" "1" "$([ "$(vols "$out" | wc -l)" -eq 1 ] && echo 1 || echo 0)"
+check "prepare --root runs the image" "1" "$(grep -c '^pi-jail:latest$' "$out")"
+check "prepare --root passes the command through" "true" "$(grep -A1 '^pi-jail:latest$' "$out" | tail -1)"
+check "prepare --root maps no host loopback" "0" \
+	"$(grep -cE 'pasta|169\\.254\\.1\\.3|host\\.containers\\.internal' "$out")"
+check "prepare --root passes no env-file" "0" "$(grep -c '^--env-file$' "$out")"
+check "prepare --root mounts no jail home" "0" "$(grep -c ':/home' "$out")"
+check "prepare --root has no -it flags" "0" "$(grep -cE '^-(i|t)+$' "$out")"
+# default mode is unchanged: keep-id stays
+: >"$out"
+( cd "$T" && HOME="$PREP/home" XDG_CONFIG_HOME="$PREP/cfg" PATH="$PREP/bin:$PATH" \
+	"$P" prepare -v "$PREP/store:/opt/store:z" true ) >/dev/null 2>&1
+check "prepare default keeps keep-id userns" "1" "$(grep -c '^--userns=keep-id$' "$out")"
+# --root needs a command like every prepare invocation
+given_root_prepare --root >/dev/null 2>&1
+check "prepare --root without a command is usage error" "2" "$?"
+# flag order: --root before, between, and after -v mounts all parse
+for flagorder in "--root -v $PREP/store:/opt/store:z true" "-v $PREP/store:/opt/store:z --root true"; do
+	given_root_prepare $flagorder
+	check "prepare parses flag order: $flagorder" "0" "$?"
+done
+
 # --- yamllint recipe: shared store prepare + adopt ---------------------------
 # given: a shared tool store, a stubbed pj, and no host yamllint involvement
 # when: recipes/yamllint.sh runs

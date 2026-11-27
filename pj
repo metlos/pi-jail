@@ -26,9 +26,10 @@ usage() {
 	echo "       pj open <ws/name> [args...] run the pi coding agent in the workspace's jail" >&2
 	echo "       pj debug <ws/name>          start a shell in the workspace's jail" >&2
 	echo "       pj exec <ws/name> <cmd...>  run a command in the workspace's jail (non-interactive)" >&2
-	echo "       pj prepare [-v <src>:<dst>[:opts]]... <cmd...>" >&2
+	echo "       pj prepare [--root] [-v <src>:<dst>[:opts]]... <cmd...>" >&2
 	echo "                                    run a command in a throwaway jail-boundary-free" >&2
 	echo "                                    container; only the given mounts, no jail context" >&2
+	echo "         --root                      container root (default userns; still rootless)" >&2
 	echo "       pj inject                   list the tool recipes in ~/.config/pi-jail/recipes" >&2
 	echo "       pj inject <name> [args...]  run a tool recipe at the project root" >&2
 	echo "         --verify <ws/name>         export PI_JAIL_VERIFY_WS=<ws/name> for the recipe" >&2
@@ -518,10 +519,15 @@ cmd_exec() {
 # state, not of a project.
 cmd_prepare() {
 	[ $# -ge 1 ] || usage
-	local spec
+	local spec root=
 	declare -a mounts=()
-	while [ "${1:-}" = "-v" ] || [ "${1:-}" = "--volume" ]; do
+	while [ "${1:-}" = "--root" ] || [ "${1:-}" = "-v" ] || [ "${1:-}" = "--volume" ]; do
 		[ $# -ge 2 ] || usage
+		if [ "$1" = "--root" ]; then
+			root=1
+			shift
+			continue
+		fi
 		spec=$2
 		# Relative srcs resolve against the invocation dir, like cmd_config.
 		case ${spec%%:*} in
@@ -535,7 +541,12 @@ cmd_prepare() {
 	[ $# -ge 1 ] || usage
 	# No jail home is mounted: the image's /home is root-owned, so the
 	# entrypoint seeding (and tool caches) need a writable throwaway HOME.
-	podman run --rm --userns=keep-id ${mounts[@]+"${mounts[@]}"} \
+	# --root keeps every prepare property but maps the default user namespace
+	# (container root = the host user, still rootless) so package managers can
+	# chown inside mounted stores, e.g. dnf --installroot.
+	local userns=(--userns=keep-id)
+	[ -n "$root" ] && userns=()
+	podman run --rm ${userns[@]+"${userns[@]}"} ${mounts[@]+"${mounts[@]}"} \
 		--env HOME=/tmp pi-jail:latest "$@"
 }
 

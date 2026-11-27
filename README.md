@@ -221,6 +221,13 @@ recipes use it to prepare shared host-side tool stores before adopting them per 
 `HOME=/tmp`: the image's own `/home` is root-owned, and prepare containers keep persistent state in their mounted
 stores, never in a home directory.
 
+`pj prepare --root` runs the same throwaway container but maps the default user namespace instead of `keep-id`, so the
+command runs as root inside the container. This is still rootless podman: container root maps to your host user, so it
+gains no host privilege - it only lets tools that insist on euid 0 work, package managers chowning files into a mounted
+store (`dnf --installroot`, `apk --root`). Everything else about prepare is unchanged: only the given mounts, no jail
+context, no loopback mapping, throwaway `HOME`. Recipes that build stores as plain user (like `yamllint`) do not need
+it.
+
 It is useful whenever host-side state needs to be built with the jail image's tools (its `uv`, compilers, linkers)
 without belonging to any one project: bootstrapping a shared tool store that several projects then mount read-only,
 pre-building dependencies once instead of per project, or running one-off commands in the image outside a jail. It is
