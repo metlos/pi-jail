@@ -18,6 +18,9 @@
 #   wrappers/luarocks - the LuaRocks program under the store's lua, with store
 #                  paths and --lua-dir=/opt/nvim/usr baked in (Fedora's
 #                  wrapper hardcodes /usr paths and drives PUC lua-5.1)
+#   wrappers/stylua - the upstream release binary (static musl, so no store or
+#                  image libraries): Fedora does not package stylua, and it is
+#                  not a rock - the release zip is the official channel
 # One file is mounted outside the store: nvim's lpeg dependency is a DT_NEEDED
 # with an absolute path (/usr/lib64/lua/5.1/lpeg.so) that no environment
 # variable can redirect, so the recipe mounts the store's copy there.
@@ -41,15 +44,17 @@ target=/opt/nvim
 # the recipe checks them as its prepare marker, like yamllint's venv launcher.
 prepared=$store/wrappers/nvim
 luarocks_wrapper=$store/wrappers/luarocks
+stylua_bin=$store/wrappers/stylua
 
 # Prepare once, share across projects. The store is frozen at the image's
 # package versions until deleted and re-run; upgrading means exactly that.
-if [ -x "$prepared" ] && [ -x "$luarocks_wrapper" ]; then
+if [ -x "$prepared" ] && [ -x "$luarocks_wrapper" ] && [ -x "$stylua_bin" ]; then
   note "store already prepared at $store; nothing to prepare"
 else
   echo
   echo "Prepare the shared nvim toolchain store at $store"
-  echo "(dnf installs neovim, luajit, luarocks and headers into it, at the jail image's Fedora)?"
+  echo "(dnf installs neovim, luajit, luarocks and headers into it, at the jail image's Fedora;"
+  echo "the stylua release binary is fetched from upstream)?"
   printf 'Prepare now? [y/N] '
   read -r answer || answer=
   case $answer in
@@ -123,6 +128,17 @@ else
     printf "#!/bin/sh\nexec %s/usr/bin/lua %s/wrappers/luarocks-main.lua --lua-dir=%s/usr \"\$@\"\n" \
       '"$target"' '"$target"' '"$target"' >'"$target"'/wrappers/luarocks
     chmod +x '"$target"'/wrappers/luarocks
+    # stylua: Rust binary, not packaged by Fedora and not a rock; the official
+    # channel is the release zip. Static musl build: no runtime dependencies,
+    # immune to image glibc drift for the lifetime of the store. unzip is not
+    # in the image, python3 is; it lives in wrappers/, already on
+    # [path-prepend].
+    curl -fsSL -o /tmp/stylua.zip \
+      https://github.com/JohnnyMorganz/StyLua/releases/latest/download/stylua-linux-x86_64-musl.zip ||
+      { echo "nvim recipe: cannot download stylua" >&2; exit 1; }
+    python3 -m zipfile -e /tmp/stylua.zip '"$target"'/wrappers/ ||
+      { echo "nvim recipe: cannot extract stylua" >&2; exit 1; }
+    chmod +x '"$target"'/wrappers/stylua
     # nvim wrapper: carries its own loader and runtime environment. The
     # parser dir must ride the runtimepath: nvim looks up parsers at its
     # compiled-in absolute path, which the store mount cannot provide.
@@ -134,6 +150,7 @@ else
   fi
   [ -x "$prepared" ] || die "prepare left no nvim wrapper in $store/bin; re-run to retry"
   [ -x "$luarocks_wrapper" ] || die "prepare left no luarocks wrapper in $store/bin; re-run to retry"
+  [ -x "$stylua_bin" ] || die "prepare left no stylua binary in $store/wrappers; re-run to retry"
   note "prepared shared nvim toolchain store: $store"
 fi
 
@@ -215,6 +232,8 @@ if [ -n "${PI_JAIL_VERIFY_WS:-}" ]; then
     sh -c 'nvim --headless "+lua local c=require(\"cjson\"); assert(c.encode({ok=true}))" +qa'
   check "luajit requires the freshly installed rock" \
     sh -c 'luajit -e "local c=require(\"cjson\"); assert(c.encode({ok=true}))"'
+  check "stylua formats Lua from stdin" \
+    sh -c 'printf "local x=1\n" | stylua - | grep -qx "local x = 1"'
   if [ "$ok" -eq 1 ]; then
     note "verification passed in $ws"
   else

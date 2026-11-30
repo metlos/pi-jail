@@ -226,6 +226,8 @@ own `LD_LIBRARY_PATH` (a dedicated dir of symlinks to nvim's non-image libraries
 the image's glibc for nvim's subprocesses), `VIMRUNTIME`, and the parser dir on `runtimepath` (tree-sitter lookup uses
 nvim's compiled-in absolute path); `wrappers/luarocks` runs the LuaRocks program under the store's lua with store paths
 and `--lua-dir` baked in (Fedora's packaged wrapper hardcodes `/usr` paths and drives PUC lua-5.1, not nvim's LuaJIT).
+`wrappers/stylua` is the upstream release binary (static musl build, so no store or image libraries): Fedora does not
+package stylua and it is not a rock, so the release zip is the official channel.
 The adoption adds `LUA_PATH`/`LUA_CPATH` pointing at `/home/.luarocks`, so `luarocks --local install <rock>` and
 `require` from nvim, luajit, and plugin tests just work; rocks stay per-project in the jail home.
 

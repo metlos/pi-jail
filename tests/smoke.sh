@@ -1522,7 +1522,9 @@ prepare)
 		mkdir -p "$NV_STORE/wrappers" "$NV_STORE/lib"
 		printf '#!/bin/sh\n' >"$NV_STORE/wrappers/nvim"
 		printf '#!/bin/sh\n' >"$NV_STORE/wrappers/luarocks"
-		chmod +x "$NV_STORE/wrappers/nvim" "$NV_STORE/wrappers/luarocks"
+		printf '#!/bin/sh\n' >"$NV_STORE/wrappers/stylua"
+		chmod +x "$NV_STORE/wrappers/nvim" "$NV_STORE/wrappers/luarocks" \
+			"$NV_STORE/wrappers/stylua"
 		;;
 	esac
 	;;
@@ -1555,6 +1557,12 @@ check "nv recipe prepare installs luarocks without its gcc dependency" "1" \
 		grep -qF -- "--nodeps" "$T/nvrec.stdout" && echo 1 || echo 0)"
 check "nv recipe prepare downloads luarocks via dnf download" "1" \
 	"$(grep -qF "download --destdir=/tmp luarocks" "$T/nvrec.stdout" && echo 1 || echo 0)"
+check "nv recipe prepare fetches the static musl stylua release" "1" \
+	"$(grep -qF "https://github.com/JohnnyMorganz/StyLua/releases/latest/download/stylua-linux-x86_64-musl.zip" \
+		"$T/nvrec.stdout" && echo 1 || echo 0)"
+check "nv recipe prepare extracts stylua with image-guaranteed python3" "1" \
+	"$(grep -qF "python3 -m zipfile -e /tmp/stylua.zip /opt/nvim/wrappers/" \
+		"$T/nvrec.stdout" && echo 1 || echo 0)"
 check "nv recipe payload has no undefined die calls" "0" \
 	"$(grep -cF 'die "' "$T/nvrec.stdout")"
 check "nv recipe prompts before writing" "1" "$(grep -c 'Adopt' "$T/nvrec.stdout")"
@@ -1614,7 +1622,9 @@ cat >"$NVREC/e2e-bin/podman" <<EOF
 mkdir -p "$NV_STORE/wrappers" "$NV_STORE/lib"
 printf '#!/bin/sh\n' >"$NV_STORE/wrappers/nvim"
 printf '#!/bin/sh\n' >"$NV_STORE/wrappers/luarocks"
-chmod +x "$NV_STORE/wrappers/nvim" "$NV_STORE/wrappers/luarocks"
+printf '#!/bin/sh\n' >"$NV_STORE/wrappers/stylua"
+chmod +x "$NV_STORE/wrappers/nvim" "$NV_STORE/wrappers/luarocks" \
+	"$NV_STORE/wrappers/stylua"
 EOF
 chmod +x "$NVREC/e2e-bin/podman"
 cat >"$NVREC/e2e-bin/pj" <<EOF
