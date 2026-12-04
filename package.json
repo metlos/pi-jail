@@ -1,0 +1,13 @@
+{
+	"name": "pi-jail",
+	"private": true,
+	"version": "0.0.0",
+	"description": "Generic, portable Pi jail on rootless Podman",
+	"license": "GPL-3.0-or-later",
+	"scripts": {
+		"test": "bats tests/"
+	},
+	"devDependencies": {
+		"bats": "^1.13.0"
+	}
+}

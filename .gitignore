@@ -1,5 +1,5 @@
 # project-wide jail config written by pj config / hand-edited
 pi-jail.conf
 
-# smoke test scratch
-.smoke-tmp/
+# npm test dependencies
+node_modules/

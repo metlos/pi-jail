@@ -367,3 +367,14 @@ acceptable; otherwise front them with an authenticated reverse proxy.
 
 Adding a host-side MCP server: copy the `mcp-atlassian.service` pattern (own port, env vars in `mcp.env`), then add a
 URL entry to the jail's `mcp.json`.
+
+## Tests
+
+From the repository root:
+
+```
+npm test
+```
+
+The suite is self-contained Bats (`tests/`): podman, tools, and gateways are stubbed, so it needs no built image or
+person configuration. Only `jj` on the `PATH` is required - files that need it skip when it is missing.

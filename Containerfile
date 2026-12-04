@@ -20,6 +20,7 @@ RUN dnf update -y \
   python3-pip \
   npm \
   which \
+  parallel \
   @development-tools \
   && dnf clean all
 
