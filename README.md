@@ -209,6 +209,21 @@ before writing. The shipped `golangci-lint` recipe mounts the realpath-resolved 
 not cover `/usr/local/bin`), requires the `go` recipe first (the linter drives the adopted `/opt/go` for package
 loading), refuses mutable version-manager aliases and non-static binaries, and asks before writing.
 
+The shipped `rust` recipe adopts the host's rustup-managed Rust. It mounts the host's `RUSTUP_HOME` read-only at
+`/opt/rustup` - every installed toolchain is visible, and the host default, `cargo +<toolchain>` and project
+`rust-toolchain.toml` files all dispatch exactly as on the host - and the host's `CARGO_HOME` writable at `/opt/cargo`,
+so the registry (downloaded crates, git checkouts) and cargo's package-cache lock are shared between the host and every
+jail: dependencies are downloaded once, and concurrent cargo runs across jails serialize correctly on the same lock
+file. Two read-only shadows inside `/opt/cargo` keep the jail from poisoning the host: `bin/` (rustup shims and
+host-installed tools like `cargo-binstall`) and `config.toml` when the host has one - `cargo install` inside the jail
+therefore fails by design; install host-side and every project sees the tool. Toolchain management (`rustup update`,
+`component add`, installing a `rust-toolchain.toml`-requested version) stays host-side: `RUSTUP_HOME` is read-only, so
+these fail inside the jail - run them on the host and retry. Rust builds stay huge but private: `target/` directories
+remain per-workspace by design, so concurrent builds and test runs in different workspaces of one project do not block
+each other on cargo's target-dir lock. The recipe requires a rustup on the host (a plain distro rustc/cargo pair without
+rustup is adopted with a private, non-shared registry instead), refuses mutable version-manager alias paths, and asks
+before writing.
+
 Some tools cannot be adopted from the host at all - Python tools like yamllint are bound to their interpreter's
 site-packages, so a host binary mount would not run in the jail. The shipped `yamllint` recipe instead prepares a
 self-contained shared store once (`uv tool install` with a uv-managed Python interpreter, via `pj prepare`) under
