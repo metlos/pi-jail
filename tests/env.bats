@@ -31,7 +31,9 @@ DUP=first
 --env
 DUP=last
 --env
-PI_JAIL_PATH_PREPEND=/container/not-on-host:/container/with spaces"
+PI_JAIL_PATH_PREPEND=/container/not-on-host:/container/with spaces
+--env
+PI_JAIL_HOME_SEEDED=1"
 	printf 'DUP=user\nPI_JAIL_PATH_PREPEND=/hijack\n' >"$T/env/cfg/pi-jail/jail.env"
 }
 
@@ -149,7 +151,9 @@ INVALID
 	assert_equals "missing path section sends empty carrier" "--env-file
 $T/env/cfg/pi-jail/jail.env
 --env
-PI_JAIL_PATH_PREPEND=" "$(env_args)"
+PI_JAIL_PATH_PREPEND=
+--env
+PI_JAIL_HOME_SEEDED=1" "$(env_args)"
 }
 
 @test "section names are ordinary workspace names independent of global config" {

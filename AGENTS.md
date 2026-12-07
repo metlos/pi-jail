@@ -13,6 +13,9 @@
 
 - Treat adopted project files and host-side jail configuration as separate ownership domains.
 - Keep user-wide pi-jail configuration in `~/.config/pi-jail`; `jail.env` supplies virtual gateway keys to the jail.
+- The jail-home seed lives in `~/.config/pi-jail/seed`: `base/` is the image seed saved and refreshed by `pj` on image
+  change (tracked by `.base-id`), `overlay/` holds person overrides; `pj open`/`pj resync` apply both onto each
+  project's `shared/home`. The repo's `seed/` directory only builds the image.
 - Keep real provider and MCP credentials on the host; never expose them to the jail.
 - Keep host-owned `pi-jail.conf` and pi-jail-specific preparation scripts untracked, even when stored at an adopted repo
   root.

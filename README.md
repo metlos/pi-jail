@@ -63,6 +63,8 @@ workspace, and from `ws/`, `pj open mytask` resolves the same as from the root.
 - `pj debug <name>` - start a shell in the workspace's jail
 - `pj exec <name> <cmd> [args...]` - run a single command in the workspace's jail, non-interactively (same mounts and
   environment as `pj open`)
+- `pj resync` - re-seed the project's jail home from the person config seed (base + overlay, see below) without opening
+  a jail
 - `pj prepare [-v <src>:<dst>[:opts]]... <cmd> [args...]` - run a command in a throwaway container outside any project:
   only the given mounts, no jail context (no workspace, repo, jail home, or config files), no host-loopback mapping;
   used by recipes to prepare shared host-side tool stores
@@ -227,9 +229,9 @@ the image's glibc for nvim's subprocesses), `VIMRUNTIME`, and the parser dir on 
 nvim's compiled-in absolute path); `wrappers/luarocks` runs the LuaRocks program under the store's lua with store paths
 and `--lua-dir` baked in (Fedora's packaged wrapper hardcodes `/usr` paths and drives PUC lua-5.1, not nvim's LuaJIT).
 `wrappers/stylua` is the upstream release binary (static musl build, so no store or image libraries): Fedora does not
-package stylua and it is not a rock, so the release zip is the official channel.
-The adoption adds `LUA_PATH`/`LUA_CPATH` pointing at `/home/.luarocks`, so `luarocks --local install <rock>` and
-`require` from nvim, luajit, and plugin tests just work; rocks stay per-project in the jail home.
+package stylua and it is not a rock, so the release zip is the official channel. The adoption adds
+`LUA_PATH`/`LUA_CPATH` pointing at `/home/.luarocks`, so `luarocks --local install <rock>` and `require` from nvim,
+luajit, and plugin tests just work; rocks stay per-project in the jail home.
 
 `pj prepare [-v <src>:<dst>[:opts]]... <cmd> [args...]` runs a command in a throwaway container with only the given
 mounts - no workspace, repo, jail home, or person configuration, and no host-loopback mapping (a prepare container
@@ -264,10 +266,26 @@ Everything person-specific is a bundle in `~/.config/pi-jail/`, injected at `pod
 | `mcp.json`      | MCP servers: URL entries (host) or stdio (in-jail)        | jail (mounted read-only)         |
 | `mcp.env`       | real MCP credentials                                      | host MCP services                |
 | `settings.json` | pi settings incl. the default model                       | jail (copied into `shared/home`) |
+| `seed/`         | jail home seed: `base/` from the image, `overlay/` yours  | jail (copied into `shared/home`) |
 
 - `pj` mounts `models.json` and `mcp.json` read-only over the seeded stubs (curated on the host, pi never writes them)
   and copies `settings.json` into `shared/home` on the project's first run: pi writes settings at runtime
   (`defaultModel`, theme), so changes stay contained in the project instead of mutating the person-global file.
+- The `seed/` directory seeds every jail home (`shared/home`) in two layers. `seed/base` is the image's built-in seed,
+  saved (and refreshed on image change, tracked by `seed/.base-id`) on every `pj open` - never edit it by hand.
+  `seed/overlay` is yours: put files there to override the base (`pj` creates both on first use). Every `pj open`
+  applies base then overlay onto `shared/home`: seed files replace their home copies (delete a home file to get the seed
+  version back; read-only copies are replaced too, home symlinks are replaced, never followed), home-only files survive,
+  and pi runtime state is spared - `settings.json` is merged (package declarations from person, base and overlay all
+  combine), `trust.json` and `models-store.json` keep what the runtime wrote. Deletions in the seed do not propagate to
+  existing homes. Entries directly in `seed/` (besides `base`, `overlay`, `.base-id`) are rejected with a diagnostic.
+- After a rebuild changed the image seed, diff your overlays against the new base with your usual tools
+  (`diff -r ~/.config/pi-jail/seed/{base,overlay}`) and adapt them; the next `pj open` applies the result.
+- Seed symlinks are resolved on the host against your home, so an overlay entry can point at files you keep elsewhere
+  (e.g. `~/.pi/agent/AGENTS.md`): the jail home gets a copy of the target's content, refreshed on every sync. A dangling
+  symlink fails the open with a diagnostic.
+- `pj resync` re-applies the seed onto `shared/home` without opening a jail - running jails see `shared/home`
+  live-mounted, so a `/reload` inside picks the changes up without a restart.
 - `pj` maps the host loopback into the jail (`pasta --map-host-loopback`), because rootless podman blocks loopback by
   default. The proxy and the host MCP services all bind loopback and are reached as `host.containers.internal`.
   Tradeoff: every host loopback service becomes reachable from the jail.
@@ -299,9 +317,9 @@ systemctl --user enable --now bifrost mcp-atlassian
 
 The services start on login (`WantedBy=default.target`); they stop at logout unless you `loginctl enable-linger $USER`.
 
-Already-initialized projects keep their seeded home (the entrypoint only adds missing files) and the `settings.json`
-copy is no-clobber too - refresh them by hand when your person config changes. The `models.json` mount shadows the old
-seeded file automatically; the stale `shared/home/.pi/agent/auth.json` still needs manual removal there, it would
+Jail homes seeded before the config seed existed keep their old contents until the next `pj open`/`pj resync` applies
+the person seed on top (seed files overwrite home copies, home-only files survive). The `models.json` mount shadows the
+old seeded file automatically; the stale `shared/home/.pi/agent/auth.json` still needs manual removal there, it would
 override the `models.json` key.
 
 ## LLM gateway

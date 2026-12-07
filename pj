@@ -26,6 +26,7 @@ usage() {
 	echo "       pj open <ws/name> [args...] run the pi coding agent in the workspace's jail" >&2
 	echo "       pj debug <ws/name>          start a shell in the workspace's jail" >&2
 	echo "       pj exec <ws/name> <cmd...>  run a command in the workspace's jail (non-interactive)" >&2
+	echo "       pj resync                   re-seed the jail home from the person config seed" >&2
 	echo "       pj prepare [--root] [-v <src>:<dst>[:opts]]... <cmd...>" >&2
 	echo "                                    run a command in a throwaway jail-boundary-free" >&2
 	echo "                                    container; only the given mounts, no jail context" >&2
@@ -241,6 +242,7 @@ check_env() {
 	case $key in
 	PATH) die "pi-jail.conf [env]: use [path-prepend] to preserve container PATH: $line" ;;
 	PI_JAIL_PATH_PREPEND) die "pi-jail.conf [env]: reserved internal variable: $line" ;;
+	PI_JAIL_HOME_SEEDED) die "pi-jail.conf [env]: reserved internal variable: $line" ;;
 	esac
 }
 
@@ -511,6 +513,116 @@ cmd_exec() {
 	PI_JAIL_INTERACTIVE= run_jail "$name" "$@"
 }
 
+# Refresh the project jail home from the person config seed without opening
+# a jail: running jails see shared/home live, so a /reload inside picks the
+# changes up without a restart.
+cmd_resync() {
+	[ $# -eq 0 ] || usage
+	cd_root
+	local cfg
+	cfg=$(dirname "$(seed_config_dir)")
+	for f in jail.env models.json settings.json mcp.json; do
+		[ -f "$cfg/$f" ] || die "missing $cfg/$f - see the LLM proxy section in the pi-jail README"
+	done
+	sync_seed_home "$PWD/shared/home" "$(seed_config_dir)" "$cfg/settings.json"
+}
+
+# The person-wide seed directory under the pi-jail config dir.
+seed_config_dir() {
+	printf '%s/pi-jail/seed' "${XDG_CONFIG_HOME:-$HOME/.config}"
+}
+
+# Save the image's built-in seed into seed/base, tracked by the image id in
+# seed/.base-id: refresh only when the image changed, so a plain open does
+# not pay a container start. An unreadable id (transient podman failure)
+# keeps the saved base; a changed image that fails to extract is fatal -
+# the jail could not start from it anyway.
+seed_refresh_base() { # seed_refresh_base CONFIG_SEED_DIR
+	local dir=$1 id tmp entry
+	if ! id=$(podman image inspect pi-jail:latest --format '{{.Id}}' 2>/dev/null); then
+		if [ -d "$dir/base" ] && [ -f "$dir/.base-id" ]; then
+			echo "note: cannot identify the pi-jail image; keeping the saved base seed" >&2
+			return 0
+		fi
+		die "cannot identify the pi-jail image"
+	fi
+	# regenerable extraction leftovers must not look like stray seed entries
+	mkdir -p "$dir"
+	for entry in "$dir"/.base.*; do
+		[ -e "$entry" ] && [ "${entry##*/}" != ".base-id" ] && rm -rf "${entry:?}"
+	done
+	if [ -d "$dir/base" ] && [ -f "$dir/.base-id" ] && [ "$(cat "$dir/.base-id")" = "$id" ]; then
+		return 0
+	fi
+	tmp=$(mktemp -d "$dir/.base.new.XXXXXX") || die "cannot create seed temp dir"
+	if ! podman run --rm --entrypoint tar pi-jail:latest -C /usr/local/share/home-seed -cf - . | tar -C "$tmp" -xf -; then
+		rm -rf "$tmp"
+		die "cannot save the base seed from the pi-jail image"
+	fi
+	printf '%s\n' "$id" >"$dir/.base-id"
+	rm -rf "$dir/base"
+	mv "$tmp" "$dir/base" || die "cannot install the base seed"
+	echo "note: saved the pi-jail image base seed into $dir/base"
+}
+
+# Apply the person seed onto the project jail home (shared/home, live-mounted
+# in every running jail). Two layers apply in order - the saved image base,
+# then the person overlay - so seed files overwrite their home copies
+# (deleting a home file re-seeds it) while files only the home has survive.
+# Symlinks are resolved against the host: the home gets target copies, never
+# links. pi runtime state must not be clobbered, so two files are restored
+# after the copies (trust.json, models-store.json: whatever the runtime wrote
+# wins), and settings.json is merged instead (person settings plus the
+# package declarations of base and overlay). Entries beside base/ and
+# overlay/ are rejected: a file dropped into seed/ directly would never
+# apply, and the error would be silent.
+sync_seed_home() { # sync_seed_home HOME_DIR CONFIG_SEED_DIR PERSON_SETTINGS
+	local home=$1 seed=$2 person=$3 keep f layer entry sf
+	mkdir -p "$seed/overlay"
+	seed_refresh_base "$seed"
+	for entry in "$seed"/* "$seed"/.[!.]*; do
+		[ -e "$entry" ] || continue
+		case ${entry##*/} in
+		base | overlay | .base-id) ;;
+		*) die "$seed holds '$entry' outside base/ and overlay/ - overlays belong in $seed/overlay" ;;
+		esac
+	done
+	keep=$(mktemp -d) || die "cannot create seed keep dir"
+	for f in trust.json models-store.json settings.json; do
+		[ -f "$home/.pi/agent/$f" ] && cp "$home/.pi/agent/$f" "$keep/$f"
+	done
+	# --remove-destination: replace read-only home copies (git packs) and
+	# never write through symlinks the jail planted in its home; cp's
+	# message (it names the failing path) is kept for the diagnosis
+	for layer in base overlay; do
+		if ! cp_err=$(cp -rL --remove-destination "$seed/$layer/." "$home/" 2>&1); then
+			rm -rf "$keep"
+			printf '%s\n' "$cp_err" >&2
+			die "cannot seed jail home from $seed/$layer"
+		fi
+	done
+	for f in trust.json models-store.json settings.json; do
+		[ -f "$keep/$f" ] && cp "$keep/$f" "$home/.pi/agent/$f"
+	done
+	rm -rf "$keep"
+	# settings.json: pi writes it at runtime (defaultModel, theme), so the
+	# person file only seeds a missing home copy; its package declarations
+	# merge into the home settings like the seed layers' (home keys win)
+	if [ ! -f "$home/.pi/agent/settings.json" ] && [ -f "$person" ]; then
+		cp "$person" "$home/.pi/agent/settings.json"
+	fi
+	if [ -f "$home/.pi/agent/settings.json" ]; then
+		for sf in "$person" "$seed/base/.pi/agent/settings.json" \
+			"$seed/overlay/.pi/agent/settings.json"; do
+			[ -f "$sf" ] || continue
+			jq --slurpfile seed "$sf" \
+				'.packages = ((.packages // []) + ($seed[0].packages // []) | unique)' \
+				"$home/.pi/agent/settings.json" >"$home/.pi/agent/settings.json.tmp" &&
+				mv "$home/.pi/agent/settings.json.tmp" "$home/.pi/agent/settings.json"
+		done
+	fi
+}
+
 # Ephemeral preparation runner: a throwaway container with only the mounts
 # the caller gives. Unlike run_jail there is no workspace, no repo, no jail
 # home, and no config (jail.env, models.json, mcp.json) - and no host
@@ -623,8 +735,9 @@ run_jail() { # run_jail NAME CMD [ARGS...]
 		check_path "$line"
 		prefix+="${prefix:+:}$line"
 	done < <(section_lines path-prepend)
-	# Always override jail.env so it cannot inject the internal carrier.
+	# Always override jail.env so it cannot inject the internal carriers.
 	project_env+=(--env "PI_JAIL_PATH_PREPEND=$prefix")
+	project_env+=(--env "PI_JAIL_HOME_SEEDED=1")
 
 	ws_ensure_full "$name" Validate in
 	# this shell: hand-edited missing sources must fail before Podman runs.
@@ -673,11 +786,12 @@ run_jail() { # run_jail NAME CMD [ARGS...]
 	# Only the host-resolved repo-config directory is writable beneath the read-only parent.
 	vcs_vols+=("-v" "$repo_source:/home/.config/jj/repos/$repo_id:rw,z")
 
-	# settings are seeded per project (first run only): pi writes them inside the
-	# jail (defaultModel, theme), so changes stay in this project instead of
-	# mutating the person-global config
 	mkdir -p "$PWD/shared/home/.pi/agent"
-	cp -n "$cfg/settings.json" "$PWD/shared/home/.pi/agent/settings.json"
+	# the jail home is seeded host-side: the entrypoint's own seeding (image
+	# seed, no person config) is skipped, and the person config seed is applied
+	# directly onto shared/home - live-mounted in the jail, so a later
+	# `pj resync` reaches a running jail too
+	sync_seed_home "$PWD/shared/home" "$(seed_config_dir)" "$cfg/settings.json"
 
 	# announce the extra mounts: the jail boundary differs per config, keep it
 	# visible instead of silently behaving differently per repo
@@ -733,6 +847,7 @@ drop) shift; cmd_drop "$@" ;;
 config) shift; cmd_config "$@" ;;
 open) shift; [ $# -ge 1 ] || usage; cmd_open "$@" ;;
 exec) shift; cmd_exec "$@" ;;
+resync) shift; [ $# -eq 0 ] || usage; cmd_resync ;;
 prepare) shift; cmd_prepare "$@" ;;
 inject) shift; cmd_inject "$@" ;;
 debug) shift; [ $# -eq 1 ] || usage; cmd_debug "$@" ;;

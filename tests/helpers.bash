@@ -30,6 +30,19 @@ require_jj() {
 	command -v jj >/dev/null 2>&1 || skip "jj is required"
 }
 
+# jq is required for the settings.json package merge during home seeding.
+require_jq() {
+	command -v jq >/dev/null 2>&1 || skip "jq is required"
+}
+
+# Per-test fake bin dir: tests put their own podman (and other stubs) here.
+# Re-created by every test file's setup() unless it has its own BIN handling.
+reset_bin() {
+	BIN="$BATS_TEST_TMPDIR/bin"
+	rm -rf "$BIN"
+	mkdir -p "$BIN"
+}
+
 # A fake adopted project: jj repo, ws/, podman stub appending argv to PODMAN_OUT.
 # Files are created after adoption, when the narrowed pattern keeps jj's
 # auto-tracking from absorbing and deleting them.
@@ -37,13 +50,20 @@ mkproj() { # mkproj DIR PODMAN_OUT
 	mkdir "$1"
 	(cd "$1" && jj git init --colocate) >/dev/null 2>&1
 	adopt "$1"
-	mkdir -p "$1/bin" "$1/home" "$1/shared/home" "$1/shared/project" "$1/cfg/pi-jail" \
-		"$1/ws/foo"
+	# seed/base saved for the fixed image id below: pj open's base refresh
+	# matches the marker and never needs the (stubbed) podman to extract
+	mkdir -p "$1/bin" "$1/home" "$1/shared/home" "$1/shared/project" \
+		"$1/cfg/pi-jail/seed/base" "$1/cfg/pi-jail/seed/overlay" "$1/ws/foo"
 	: >"$1/cfg/pi-jail/jail.env"
 	for f in models.json mcp.json settings.json; do : >"$1/cfg/pi-jail/$f"; done
+	printf 'sha256:test-image\n' >"$1/cfg/pi-jail/seed/.base-id"
 	cat >"$1/bin/podman" <<EOF
 #!/bin/sh
 printf '%s\n' "\$@" >>"$2"
+case " \$* " in
+*' inspect pi-jail:latest '*) printf 'sha256:test-image\n'; exit 0 ;;
+esac
+exit 0
 EOF
 	chmod +x "$1/bin/podman"
 }

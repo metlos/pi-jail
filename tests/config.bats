@@ -226,7 +226,9 @@ DUP=last
 --env
 AFTER=value
 --env
-PI_JAIL_PATH_PREPEND=/container/not-on-host:/container/with spaces:/last:/added:/final:/tail" "$(env_args)"
+PI_JAIL_PATH_PREPEND=/container/not-on-host:/container/with spaces:/last:/added:/final:/tail
+--env
+PI_JAIL_HOME_SEEDED=1" "$(env_args)"
 	done
 	assert_equals "CLI payloads never execute" "1" \
 		"$([ ! -e "$T/env/env-payload" ] && [ ! -e "$T/env/env-backtick" ] && echo 1 || echo 0)"
