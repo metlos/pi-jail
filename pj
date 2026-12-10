@@ -519,12 +519,7 @@ cmd_exec() {
 cmd_resync() {
 	[ $# -eq 0 ] || usage
 	cd_root
-	local cfg
-	cfg=$(dirname "$(seed_config_dir)")
-	for f in jail.env models.json settings.json mcp.json; do
-		[ -f "$cfg/$f" ] || die "missing $cfg/$f - see the LLM proxy section in the pi-jail README"
-	done
-	sync_seed_home "$PWD/shared/home" "$(seed_config_dir)" "$cfg/settings.json"
+	sync_seed_home "$PWD/shared/home" "$(seed_config_dir)"
 }
 
 # The person-wide seed directory under the pi-jail config dir.
@@ -572,12 +567,12 @@ seed_refresh_base() { # seed_refresh_base CONFIG_SEED_DIR
 # Symlinks are resolved against the host: the home gets target copies, never
 # links. pi runtime state must not be clobbered, so two files are restored
 # after the copies (trust.json, models-store.json: whatever the runtime wrote
-# wins), and settings.json is merged instead (person settings plus the
-# package declarations of base and overlay). Entries beside base/ and
+# wins), and settings.json is merged instead (an existing home copy keeps its
+# keys and gains the package declarations of base and overlay). Entries beside base/ and
 # overlay/ are rejected: a file dropped into seed/ directly would never
 # apply, and the error would be silent.
-sync_seed_home() { # sync_seed_home HOME_DIR CONFIG_SEED_DIR PERSON_SETTINGS
-	local home=$1 seed=$2 person=$3 keep f layer entry sf
+sync_seed_home() { # sync_seed_home HOME_DIR CONFIG_SEED_DIR
+	local home=$1 seed=$2 keep f layer entry sf
 	mkdir -p "$seed/overlay"
 	seed_refresh_base "$seed"
 	for entry in "$seed"/* "$seed"/.[!.]*; do
@@ -605,14 +600,10 @@ sync_seed_home() { # sync_seed_home HOME_DIR CONFIG_SEED_DIR PERSON_SETTINGS
 		[ -f "$keep/$f" ] && cp "$keep/$f" "$home/.pi/agent/$f"
 	done
 	rm -rf "$keep"
-	# settings.json: pi writes it at runtime (defaultModel, theme), so the
-	# person file only seeds a missing home copy; its package declarations
-	# merge into the home settings like the seed layers' (home keys win)
-	if [ ! -f "$home/.pi/agent/settings.json" ] && [ -f "$person" ]; then
-		cp "$person" "$home/.pi/agent/settings.json"
-	fi
+	# settings.json: pi writes it at runtime (defaultModel, theme), so the seed
+	# copy only fills a missing home copy; seed package declarations merge in
 	if [ -f "$home/.pi/agent/settings.json" ]; then
-		for sf in "$person" "$seed/base/.pi/agent/settings.json" \
+		for sf in "$seed/base/.pi/agent/settings.json" \
 			"$seed/overlay/.pi/agent/settings.json"; do
 			[ -f "$sf" ] || continue
 			jq --slurpfile seed "$sf" \
@@ -704,15 +695,12 @@ run_jail() { # run_jail NAME CMD [ARGS...]
 	local name=$1
 	shift
 	cd_root
-	# at run time (models.json mounted over the seeded stub, settings.json copied)
+	# at run time (pi config comes from the seed overlay, see sync_seed_home)
 	local cfg="${XDG_CONFIG_HOME:-$HOME/.config}/pi-jail"
-	local f
-	for f in jail.env models.json settings.json mcp.json; do
-		[ -f "$cfg/$f" ] || {
-			echo "pj: missing $cfg/$f - see the LLM proxy section in the pi-jail README" >&2
-			exit 1
-		}
-	done
+	[ -f "$cfg/jail.env" ] || {
+		echo "pj: missing $cfg/jail.env - see the LLM proxy section in the pi-jail README" >&2
+		exit 1
+	}
 
 	# fail fast instead of letting podman auto-create missing bind sources as
 	# root-owned junk on the host
@@ -791,7 +779,7 @@ run_jail() { # run_jail NAME CMD [ARGS...]
 	# seed, no person config) is skipped, and the person config seed is applied
 	# directly onto shared/home - live-mounted in the jail, so a later
 	# `pj resync` reaches a running jail too
-	sync_seed_home "$PWD/shared/home" "$(seed_config_dir)" "$cfg/settings.json"
+	sync_seed_home "$PWD/shared/home" "$(seed_config_dir)"
 
 	# announce the extra mounts: the jail boundary differs per config, keep it
 	# visible instead of silently behaving differently per repo
@@ -825,8 +813,6 @@ run_jail() { # run_jail NAME CMD [ARGS...]
 		--add-host host.containers.internal:169.254.1.3 \
 		--env-file "$cfg/jail.env" \
 		"${project_env[@]}" \
-		-v "$cfg/models.json:/home/.pi/agent/models.json:ro,z" \
-		-v "$cfg/mcp.json:/home/.pi/agent/mcp.json:ro,z" \
 		"${vcs_vols[@]}" \
 		-v "$PWD/ws/$name:/work/ws/$name:z" \
 		-v "$PWD/.jj/repo:/work/.jj/repo:z" \

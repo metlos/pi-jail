@@ -272,27 +272,35 @@ not a way to run arbitrary workloads with jail privileges - it has fewer mounts 
 The agent never sees a real API key - LLM or MCP - and nothing person-specific lives in the image or the repo.
 Everything person-specific is a bundle in `~/.config/pi-jail/`, injected at `podman run` time:
 
-| file            | contents                                                  | consumed by                      |
-| --------------- | --------------------------------------------------------- | -------------------------------- |
-| `config.json`   | LLM gateway: providers, virtual key                       | gateway service                  |
-| `bifrost.env`   | real LLM API keys + the jail's virtual key                | gateway service, your shell      |
-| `models.json`   | model list: providers at the proxy, `$VAR` keys, metadata | jail (mounted read-only)         |
-| `jail.env`      | virtual LLM keys                                          | jail environment                 |
-| `mcp.json`      | MCP servers: URL entries (host) or stdio (in-jail)        | jail (mounted read-only)         |
-| `mcp.env`       | real MCP credentials                                      | host MCP services                |
-| `settings.json` | pi settings incl. the default model                       | jail (copied into `shared/home`) |
-| `seed/`         | jail home seed: `base/` from the image, `overlay/` yours  | jail (copied into `shared/home`) |
+| file          | contents                                                 | consumed by                      |
+| ------------- | -------------------------------------------------------- | -------------------------------- |
+| `config.json` | LLM gateway: providers, virtual key                      | gateway service                  |
+| `bifrost.env` | real LLM API keys + the jail's virtual key               | gateway service, your shell      |
+| `jail.env`    | virtual LLM keys                                         | jail environment                 |
+| `mcp.env`     | real MCP credentials                                     | host MCP services                |
+| `seed/`       | jail home seed: `base/` from the image, `overlay/` yours | jail (copied into `shared/home`) |
 
-- `pj` mounts `models.json` and `mcp.json` read-only over the seeded stubs (curated on the host, pi never writes them)
-  and copies `settings.json` into `shared/home` on the project's first run: pi writes settings at runtime
-  (`defaultModel`, theme), so changes stay contained in the project instead of mutating the person-global file.
+The config root holds what the host services and the jail environment read; everything that lands in the jail home, pi
+configuration included, lives in `seed/overlay`:
+
+| file in `seed/overlay/.pi/agent/` | contents                                                    |
+| --------------------------------- | ----------------------------------------------------------- |
+| `models.json`                     | model list: providers at the gateway, `$VAR` keys, metadata |
+| `mcp.json`                        | MCP servers: URL entries (host) or stdio (in-jail)          |
+| `settings.json`                   | pi settings incl. the default model                         |
+
+- `models.json` and `mcp.json` are replaced on every `pj open`/`pj resync`, so the host copy stays the source of truth;
+  an edit made inside the jail (e.g. `pi mcp add`) lasts only until the next sync of that project.
+- `settings.json` is pi runtime state (`defaultModel`, theme): the overlay copy seeds only a home without one (first
+  run, or after deleting `shared/home/.pi/agent/settings.json`); afterwards only its `packages` merge in, so runtime
+  changes stay contained in the project.
 - The `seed/` directory seeds every jail home (`shared/home`) in two layers. `seed/base` is the image's built-in seed,
   saved (and refreshed on image change, tracked by `seed/.base-id`) on every `pj open` - never edit it by hand.
   `seed/overlay` is yours: put files there to override the base (`pj` creates both on first use). Every `pj open`
   applies base then overlay onto `shared/home`: seed files replace their home copies (delete a home file to get the seed
   version back; read-only copies are replaced too, home symlinks are replaced, never followed), home-only files survive,
-  and pi runtime state is spared - `settings.json` is merged (package declarations from person, base and overlay all
-  combine), `trust.json` and `models-store.json` keep what the runtime wrote. Deletions in the seed do not propagate to
+  and pi runtime state is spared - `settings.json` is merged (package declarations from base and overlay join the home
+  copy), `trust.json` and `models-store.json` keep what the runtime wrote. Deletions in the seed do not propagate to
   existing homes. Entries directly in `seed/` (besides `base`, `overlay`, `.base-id`) are rejected with a diagnostic.
 - After a rebuild changed the image seed, diff your overlays against the new base with your usual tools
   (`diff -r ~/.config/pi-jail/seed/{base,overlay}`) and adapt them; the next `pj open` applies the result.
@@ -309,12 +317,11 @@ Everything person-specific is a bundle in `~/.config/pi-jail/`, injected at `pod
 Setup:
 
 ```
-mkdir -p ~/.config/pi-jail ~/.config/systemd/user
-cp proxy/config.json.example proxy/models.json.example proxy/settings.json.example
-  proxy/mcp.json.example ~/.config/pi-jail/
-mv ~/.config/pi-jail/models.json.example ~/.config/pi-jail/models.json
-mv ~/.config/pi-jail/settings.json.example ~/.config/pi-jail/settings.json
-mv ~/.config/pi-jail/mcp.json.example ~/.config/pi-jail/mcp.json
+mkdir -p ~/.config/pi-jail/seed/overlay/.pi/agent ~/.config/systemd/user
+cp proxy/config.json.example ~/.config/pi-jail/config.json
+for f in models settings mcp; do
+  cp proxy/$f.json.example ~/.config/pi-jail/seed/overlay/.pi/agent/$f.json
+done
 cp proxy/jail.env.example ~/.config/pi-jail/jail.env
 cp proxy/bifrost.service proxy/mcp-atlassian.service ~/.config/systemd/user/
 
@@ -333,9 +340,9 @@ systemctl --user enable --now bifrost mcp-atlassian
 The services start on login (`WantedBy=default.target`); they stop at logout unless you `loginctl enable-linger $USER`.
 
 Jail homes seeded before the config seed existed keep their old contents until the next `pj open`/`pj resync` applies
-the person seed on top (seed files overwrite home copies, home-only files survive). The `models.json` mount shadows the
-old seeded file automatically; the stale `shared/home/.pi/agent/auth.json` still needs manual removal there, it would
-override the `models.json` key.
+the person seed on top (seed files overwrite home copies, home-only files survive). The overlay `models.json` replaces
+the old seeded file automatically; the stale `shared/home/.pi/agent/auth.json` still needs manual removal there, it
+would override the `models.json` key.
 
 ## LLM gateway
 
@@ -372,8 +379,8 @@ gateway's file), add to `.zshrc`:
 Note your shell now exports real keys, so anything that forwards your shell environment (devcontainers, remote tooling)
 can see them.
 
-Adding a model: add an entry to `~/.config/pi-jail/models.json`, with the provider prefix in its id (`myrouter/<id>`).
-Nothing else - routing works by the id's prefix.
+Adding a model: add an entry to `~/.config/pi-jail/seed/overlay/.pi/agent/models.json`, with the provider prefix in its
+id (`myrouter/<id>`). Nothing else - routing works by the id's prefix.
 
 Adding a provider: a `providers` entry in `config.json` (plus its `provider_configs` permission on the virtual key), a
 provider block in `models.json`, and the key vars in `bifrost.env` (real) and `jail.env` (virtual). A name not built

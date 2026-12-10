@@ -370,7 +370,6 @@ PROJECT_TOKEN=host-owned
 	chmod +x "$T/podman"
 	mkdir -p "$R/home" "$R/cfg/pi-jail" "$R/shared/project"
 	: >"$R/cfg/pi-jail/jail.env"
-	for f in models.json mcp.json settings.json; do : >"$R/cfg/pi-jail/$f"; done
 	# when: opening jail
 	run open_sparse
 	# then: sparse pattern heals before Podman and files rematerialize (known baseline failure)

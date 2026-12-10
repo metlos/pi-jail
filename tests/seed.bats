@@ -13,10 +13,9 @@ setup() {
 	IMG_ID="sha256:deadbeef"
 }
 
-# A config dir with an empty overlay and person settings.json.
+# A config dir with an empty overlay.
 mkcfg() { # mkcfg DIR
 	mkdir -p "$1/pi-jail/seed/overlay"
-	printf '{"packages": ["user-package"]}\n' >"$1/pi-jail/settings.json"
 }
 
 mkbase() { # mkbase DIR  -- seed/base with AGENTS.md, skills, settings.json
@@ -105,7 +104,7 @@ proj_pj() { # proj_pj ROOT ARGS...
 		"$(cat "$T/boot/cfg/pi-jail/seed/.base-id")"
 	assert_equals "home seeded from saved base" "image seed" \
 		"$(cat "$T/boot/shared/home/.pi/agent/AGENTS.md")"
-	assert_equals "settings merge spans person and base" '["image-package","user-package"]' \
+	assert_equals "settings carry base packages" '["image-package"]' \
 		"$(jq -c .packages "$T/boot/shared/home/.pi/agent/settings.json")"
 	# when: opening again with the same image
 	: >"$out"
@@ -148,13 +147,38 @@ proj_pj() { # proj_pj ROOT ARGS...
 	printf '{}\n' >"$home_pi/models-store.json"
 	# when: opening the jail
 	proj_pj "$T/state" open foo >/dev/null 2>&1
-	# then: person, base and overlay packages all merge; state files stay
-	assert_equals "settings merge spans all three layers" \
-		'["base-package","home-package","overlay-package","user-package"]' \
+	# then: base and overlay packages merge into the home; state files stay
+	assert_equals "settings merge spans home, base and overlay" \
+		'["base-package","home-package","overlay-package"]' \
 		"$(jq -c .packages "$home_pi/settings.json")"
 	assert_equals "settings merge keeps home settings" "m" "$(jq -r .defaultModel "$home_pi/settings.json")"
 	assert_equals "trust.json untouched" '{"trusted": true}' "$(cat "$home_pi/trust.json")"
 	assert_equals "models-store.json untouched" '{}' "$(cat "$home_pi/models-store.json")"
+}
+
+@test "overlay pi config seeds a fresh home without root config files" {
+	# given: pi config only in the overlay, none at the config root
+	PODMAN_OUT="$T/pic.out" out="$T/pic.out"
+	mkproj "$T/pic" "$out"
+	mkpodman
+	mksavedbase "$T/pic/cfg/pi-jail/seed"
+	rm -f "$T/pic/cfg/pi-jail/"{settings,mcp,models}.json
+	local ov="$T/pic/cfg/pi-jail/seed/overlay/.pi/agent" home_pi="$T/pic/shared/home/.pi/agent"
+	mkdir -p "$ov"
+	printf '{"defaultModel": "m", "packages": ["overlay-package"]}\n' >"$ov/settings.json"
+	printf '{"mcpServers": {}}\n' >"$ov/mcp.json"
+	printf '{"providers": {}}\n' >"$ov/models.json"
+	# when: opening the jail
+	status=0
+	proj_pj "$T/pic" open foo >"$T/pic/stdout" 2>"$T/pic/stderr" || status=$?
+	# then: the overlay files land in the home, not as mounts
+	assert_equals "open succeeds without root pi config" "0" "$status"
+	assert_equals "overlay settings keys seeded" "m" "$(jq -r .defaultModel "$home_pi/settings.json" 2>/dev/null)"
+	assert_equals "overlay and base packages merged" '["base-package","overlay-package"]' \
+		"$(jq -c .packages "$home_pi/settings.json" 2>/dev/null)"
+	assert_equals "overlay mcp.json seeded" '{"mcpServers": {}}' "$(cat "$home_pi/mcp.json" 2>/dev/null)"
+	assert_equals "overlay models.json seeded" '{"providers": {}}' "$(cat "$home_pi/models.json" 2>/dev/null)"
+	assert_equals "no pi config mounted over the home" "0" "$(grep -c '/home/.pi/agent/' "$out" || true)"
 }
 
 @test "sync keeps home-only files and ignores seed deletions" {
@@ -374,7 +398,6 @@ EOF
 	PODMAN_OUT="$T/noseed.out" out="$T/noseed.out"
 	mkproj "$T/noseed" "$out"
 	mkdir -p "$T/noseed/cfg/pi-jail"
-	printf '{"packages": ["user-package"]}\n' >"$T/noseed/cfg/pi-jail/settings.json"
 	mkimage "$T/image"
 	mkpodman
 	# when: opening the jail

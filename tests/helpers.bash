@@ -55,7 +55,6 @@ mkproj() { # mkproj DIR PODMAN_OUT
 	mkdir -p "$1/bin" "$1/home" "$1/shared/home" "$1/shared/project" \
 		"$1/cfg/pi-jail/seed/base" "$1/cfg/pi-jail/seed/overlay" "$1/ws/foo"
 	: >"$1/cfg/pi-jail/jail.env"
-	for f in models.json mcp.json settings.json; do : >"$1/cfg/pi-jail/$f"; done
 	printf 'sha256:test-image\n' >"$1/cfg/pi-jail/seed/.base-id"
 	cat >"$1/bin/podman" <<EOF
 #!/bin/sh

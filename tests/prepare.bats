@@ -21,7 +21,7 @@ setup() {
 	mkdir -p "$T/prep/src"
 	PREP="$T/prep"
 	mkdir -p "$PREP/home" "$PREP/cfg/pi-jail" "$PREP/bin"
-	for f in jail.env models.json settings.json mcp.json; do : >"$PREP/cfg/pi-jail/$f"; done
+	: >"$PREP/cfg/pi-jail/jail.env"
 	cat >"$PREP/bin/podman" <<EOF
 #!/bin/sh
 printf '%s\n' "\$@" >>"$out"

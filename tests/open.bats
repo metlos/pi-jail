@@ -17,7 +17,7 @@ setup() {
 	mkproj "$T/base" "$out"
 	( cd "$T/base" && HOME="$PWD/home" XDG_CONFIG_HOME="$PWD/cfg" PATH="$PWD/bin:$PATH" \
 		"$BATS_TEST_DIRNAME/../pj" open foo ) >/dev/null 2>&1
-	assert_equals "baseline includes initialized jj parent and repo mounts" "9" "$(vols "$out" | wc -l)"
+	assert_equals "baseline includes initialized jj parent and repo mounts" "7" "$(vols "$out" | wc -l)"
 	assert_equals "baseline home mount last" \
 		"$T/base/shared/home:/home:z" "$(vols "$out" | tail -1)"
 	assert_equals "baseline mounts newly initialized jj config read-only" "1" \
@@ -61,9 +61,9 @@ KEEP=value
 EOF
 	( cd "$T/vols" && HOME="$PWD/home" XDG_CONFIG_HOME="$PWD/cfg" PATH="$PWD/bin:$PATH" \
 		"$BATS_TEST_DIRNAME/../pj" open foo ) >"$T/vols/stdout" 2>&1
-	assert_equals "3 extra mounts appended" "12" "$(vols "$out" | wc -l)"
+	assert_equals "3 extra mounts appended" "10" "$(vols "$out" | wc -l)"
 	assert_equals "extra mount after fixed ones" \
-		"$T/vols/shared/project:/work/shared/project" "$(vols "$out" | head -10 | tail -1)"
+		"$T/vols/shared/project:/work/shared/project" "$(vols "$out" | head -8 | tail -1)"
 	assert_equals "env section not mounted" "0" "$(vols "$out" | grep -c 'KEEP=value')"
 	assert_equals "shadowing mount allowed" "1" "$(vols "$out" | grep -c ':/home$')"
 	assert_equals "startup line lists mounts" "1" \
