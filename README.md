@@ -207,7 +207,10 @@ prepends `/opt/go/bin` to the jail `PATH`, sets `GOTOOLCHAIN=local`, refuses mut
 before writing. The shipped `golangci-lint` recipe mounts the realpath-resolved host binary read-only at
 `/opt/golangci-lint/golangci-lint` and prepends `/opt/golangci-lint` to the jail `PATH` (the image's default PATH does
 not cover `/usr/local/bin`), requires the `go` recipe first (the linter drives the adopted `/opt/go` for package
-loading), refuses mutable version-manager aliases and non-static binaries, and asks before writing.
+loading), refuses mutable version-manager aliases and non-static binaries, and asks before writing. The shipped `helm`
+recipe mounts the realpath-resolved host binary read-only at `/opt/helm/helm` and prepends `/opt/helm` to the jail
+`PATH`; it refuses non-static binaries (upstream release builds are static, distro packages are not), and asks before
+writing.
 
 The shipped `rust` recipe adopts the host's rustup-managed Rust. It mounts the host's `RUSTUP_HOME` read-only at
 `/opt/rustup` - every installed toolchain is visible, and the host default, `cargo +<toolchain>` and project
