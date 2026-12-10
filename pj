@@ -21,6 +21,7 @@ usage() {
 	echo "         -v, --volume <src>:<dst>[:opts]  extra mount (host source must exist)" >&2
 	echo "         -e, --env NAME=value            literal env assignment; duplicates last-wins" >&2
 	echo "         -p, --path /dir[:/dir...]        prepend absolute container directories to PATH" >&2
+	echo "         -H, --host <name>:<addr>        map <name> inside the jail to <addr>" >&2
 	echo "         Flags repeat/mix; at least one required. Unselected sections stay unchanged." >&2
 	echo "       pj uninit [--force]         remove workspaces, restore full checkout at repo root" >&2
 	echo "       pj open <ws/name> [args...] run the pi coding agent in the workspace's jail" >&2
@@ -179,8 +180,8 @@ section_lines() { # section_lines NAME
 
 # Nonempty arrays select sections. Consolidate repeated headers once, retaining
 # untouched bytes and all comments/blanks. One rename commits the whole update.
-write_config() ( # write_config VOLUMES_ARRAY ENV_ARRAY PATHS_ARRAY
-	local -A lists=([volumes]=$1 [env]=$2 [path-prepend]=$3) found=()
+write_config() ( # write_config VOLUMES_ARRAY ENV_ARRAY PATHS_ARRAY HOSTS_ARRAY
+	local -A lists=([volumes]=$1 [env]=$2 [path-prepend]=$3 [hosts]=$4) found=()
 	local tmp line header section ending skip=0
 	tmp=$(mktemp .pi-jail.conf.tmp.XXXXXX) || die "cannot create config temp file"
 	trap 'rm -f -- "$tmp"' EXIT
@@ -215,7 +216,7 @@ write_config() ( # write_config VOLUMES_ARRAY ENV_ARRAY PATHS_ARRAY
 				esac
 			done <pi-jail.conf
 		fi
-		for section in volumes env path-prepend; do
+		for section in volumes env path-prepend hosts; do
 			local -n entries=${lists[$section]}
 			if [ ${#entries[@]} -gt 0 ] && [ -z "${found[$section]:-}" ]; then
 				if [ -s "$tmp" ]; then printf '\n'; fi
@@ -264,6 +265,22 @@ check_specs() { # check_specs SPECS...
 		src=${spec%%:*}
 		[ -e "$src" ] || die "pi-jail.conf [volumes]: no such host path: $src"
 	done
+}
+
+# name:addr mapping for podman --add-host; addr is split on the first colon
+# so an IPv6 literal survives in the address part. No IP-ness check: podman
+# validates the address when the jail actually starts.
+check_host() {
+	local line=$1 name addr
+	check_config_line "$line"
+	case $line in
+	*:*) ;;
+	*) die "pi-jail.conf [hosts]: expected name:addr mapping: $line" ;;
+	esac
+	name=${line%%:*}
+	addr=${line#*:}
+	[ -n "$name" ] || die "pi-jail.conf [hosts]: empty name in mapping: $line"
+	[ -n "$addr" ] || die "pi-jail.conf [hosts]: empty address in mapping: $line"
 }
 
 cmd_init() {
@@ -369,19 +386,20 @@ cmd_config() {
 		return
 	fi
 
-	declare -a volumes=() env=() paths=()
+	declare -a volumes=() env=() paths=() hosts=()
 	local flag value rest part i spec src section line
 	while [ $# -gt 0 ]; do
 		flag=$1
 		case $flag in
-		-v | --volume | -e | --env | -p | --path)
+		-v | --volume | -e | --env | -p | --path | -H | --host)
 			[ $# -ge 2 ] || usage
-			case $2 in -v | --volume | -e | --env | -p | --path | --) usage ;; esac
+			case $2 in -v | --volume | -e | --env | -p | --path | -H | --host | --) usage ;; esac
 			value=$2
 			check_config_line "$value"
 			case $flag in
 			-v | --volume) volumes+=("$value") ;;
 			-e | --env) env+=("$value") ;;
+			-H | --host) hosts+=("$value") ;;
 			-p | --path)
 				rest=$value
 				while :; do
@@ -400,7 +418,7 @@ cmd_config() {
 		esac
 	done
 	[ $# -eq 0 ] || usage
-	[ $((${#volumes[@]} + ${#env[@]} + ${#paths[@]})) -gt 0 ] || usage
+	[ $((${#volumes[@]} + ${#env[@]} + ${#paths[@]} + ${#hosts[@]})) -gt 0 ] || usage
 	# Relative -v srcs resolve against the invocation dir, not the root.
 	for i in "${!volumes[@]}"; do
 		spec=${volumes[i]} src=${spec%%:*}
@@ -409,8 +427,8 @@ cmd_config() {
 		*) volumes[i]="$inv/$src:${spec#*:}" ;;
 		esac
 	done
-	local -A lists=([volumes]=volumes [env]=env [path-prepend]=paths)
-	for section in volumes env path-prepend; do
+	local -A lists=([volumes]=volumes [env]=env [path-prepend]=paths [hosts]=hosts)
+	for section in volumes env path-prepend hosts; do
 		local -n entries=${lists[$section]}
 		[ ${#entries[@]} -gt 0 ] || continue
 		if [ "$mode" = add ]; then
@@ -423,6 +441,7 @@ cmd_config() {
 			volumes) check_specs "$line" ;;
 			env) check_env "$line" ;;
 			path-prepend) check_path "$line" ;;
+			hosts) check_host "$line" ;;
 			esac
 		done
 	done
@@ -431,7 +450,7 @@ cmd_config() {
 	if ! grep -qxF pi-jail.conf .git/info/exclude 2>/dev/null; then
 		printf '\npi-jail.conf\n' >>.git/info/exclude || die "cannot locally exclude pi-jail.conf; run pj init first"
 	fi
-	write_config volumes env paths
+	write_config volumes env paths hosts
 }
 
 # Reverse of init: remove the workspaces, restore a plain full checkout at
@@ -736,6 +755,19 @@ run_jail() { # run_jail NAME CMD [ARGS...]
 		extra_vols+=("-v" "$line")
 	done < <(section_lines volumes)
 
+	# [hosts] substitutes this symbolic name for the loopback constant used by
+	# the pasta mapping and the fixed host.containers.internal alias below.
+	local loopback=169.254.1.3
+	declare -a extra_hosts=()
+	local hname haddr
+	while IFS= read -r line; do
+		check_host "$line"
+		hname=${line%%:*}
+		haddr=${line#*:}
+		[ "$haddr" = host.containers.internal ] && haddr=$loopback
+		extra_hosts+=("--add-host" "$hname:$haddr")
+	done < <(section_lines hosts)
+
 	# Initialize and select the host-resolved repo-config directory.
 	# shortcut: host jj may adopt a substituted config ID; pin association if stronger isolation is required.
 	local xdg="${XDG_CONFIG_HOME:-$HOME/.config}"
@@ -809,8 +841,9 @@ run_jail() { # run_jail NAME CMD [ARGS...]
 	# all host loopback services become reachable from the jail.
 	podman run --rm ${PI_JAIL_INTERACTIVE:+-it} \
 		--userns=keep-id \
-		--network=pasta:--map-host-loopback,169.254.1.3 \
-		--add-host host.containers.internal:169.254.1.3 \
+		--network=pasta:--map-host-loopback,$loopback \
+		--add-host host.containers.internal:$loopback \
+		"${extra_hosts[@]}" \
 		--env-file "$cfg/jail.env" \
 		"${project_env[@]}" \
 		"${vcs_vols[@]}" \

@@ -74,6 +74,21 @@ env_args() {
 $T/c2/c:/d" "$(conf "$T/c2" volumes)"
 }
 
+@test "config set and add create and extend hosts in a new file" {
+	# given: adopted repo with no config
+	mkrepo "$T/h1"
+	adopt "$T/h1"
+	# when: setting, then adding a host mapping
+	run config_cwd "$T/h1" set -H a.b:1.2.3.4
+	# then: section is created and additions preserve order
+	assert_equals "set exit code (hosts)" "0" "$status"
+	assert_equals "set creates hosts section" "a.b:1.2.3.4" "$(conf "$T/h1" hosts)"
+	run config_cwd "$T/h1" add -H c.d:host.containers.internal
+	assert_equals "add exit code (hosts)" "0" "$status"
+	assert_equals "add appends hosts entry" "a.b:1.2.3.4
+c.d:host.containers.internal" "$(conf "$T/h1" hosts)"
+}
+
 @test "config edits consolidate repeated volume headers without multiplying mounts" {
 	# given: repeated headers around global sections
 	while IFS='|' read -r mode first second; do
@@ -261,7 +276,7 @@ PI_JAIL_HOME_SEEDED=1" "$(env_args)"
 			>>"$T/env/pi-jail.conf"
 		# when: mixing set/add short and long flags
 		run project_pj config "$mode" -p /one:/two -e A=first --volume /tmp:/mnt/new \
-			--env A=last --path /three -v /tmp:/mnt/final
+			--env A=last --path /three -v /tmp:/mnt/final -H api.test:1.2.3.4
 		# then: entries consolidate once and retain their order
 		assert_equals "mixed $mode accepts repeated short and long flags" "0" "$status"
 		assert_equals "mixed $mode consolidates sections, preserves comments, orders lists" "# top
@@ -277,12 +292,17 @@ ${old_volumes}/tmp:/mnt/new
 ${old_paths}/one
 /two
 /three
-# repeat note" "$(<"$T/env/pi-jail.conf")"
-		run project_pj config add -e A=after -p /after
+# repeat note
+
+[hosts]
+api.test:1.2.3.4" "$(<"$T/env/pi-jail.conf")"
+		run project_pj config add -e A=after -p /after --host e.f:9.9.9.9
 		[ "$status" -eq 0 ]
 		assert_equals "mixed $mode roundtrip env does not multiply entries" "${old_env}A=first
 A=last
 A=after" "$(conf "$T/env" env | grep -vE '^(#|$)')"
+		assert_equals "mixed $mode roundtrip hosts does not drop entries" "api.test:1.2.3.4
+e.f:9.9.9.9" "$(conf "$T/env" hosts)"
 	done <<'MIXED'
 set|||
 add|OLD=first\nOLD=last\n|/old\n/second\n|/tmp:/mnt/old\n
@@ -342,8 +362,11 @@ MIXED
 -p|/one::/two
 -p|/one:relative
 -v|/no-such-pj-host-directory:/mnt
+-H|nocolon
+-H|:1.2.3.4
+-H|a.b:
 INVALID_CLI
-		for flag in -v --volume -e --env -p --path; do
+		for flag in -v --volume -e --env -p --path -H --host; do
 			for bad in $'A=x\n[volumes]\n/tmp:/injected' $'/valid\r\n[env]\nA=injected' $'/valid\r'; do
 				run project_pj config "$mode" -v /tmp:/mnt/valid -e VALID=value -p /valid "$flag" "$bad"
 				assert_equals "$mode $flag rejects CR/newline before serialization/splitting" "1" "$status"
@@ -370,8 +393,8 @@ INVALID_CLI
 	while IFS='|' read -r section bad; do
 		printf '[%s]\n%s\n' "$section" "$bad" >"$T/env/pi-jail.conf"
 		cp "$T/env/pi-jail.conf" "$T/env/before.conf"
-		# when: adding valid entries to all three sections
-		run project_pj config add -v /tmp:/mnt/valid -e VALID=value -p /valid
+		# when: adding valid entries to all four sections
+		run project_pj config add -v /tmp:/mnt/valid -e VALID=value -p /valid -H a.b:1.2.3.4
 		# then: invalid retained entry blocks any update
 		assert_equals "add rejects retained invalid $section" "1" "$status"
 		assert_equals "add retains invalid $section without mutation" "0" \
@@ -380,6 +403,7 @@ INVALID_CLI
 env|BAD-NAME=value
 path-prepend|relative
 volumes|/no-such-pj-host-directory:/mnt
+hosts|badnocolon
 INVALID_RETAINED
 }
 
@@ -444,7 +468,7 @@ INVALID_RETAINED
 @test "pj help lists every config update flag" {
 	# given: installed pj copy
 	# when: requesting help
-	for flag in '-v' '--volume' '-e' '--env' '-p' '--path'; do
+	for flag in '-v' '--volume' '-e' '--env' '-p' '--path' '-H' '--host'; do
 		"$P" >"$T/help.out" 2>&1 || :
 		# then: each flag is documented
 		assert_equals "help lists $flag" "1" "$(grep -qF -- "$flag" "$T/help.out" && echo 1 || echo 0)"

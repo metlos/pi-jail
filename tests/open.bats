@@ -10,6 +10,11 @@ setup() {
 	T="$BATS_TEST_TMPDIR"
 }
 
+# --add-host values of the stubbed podman run, in order (one arg per line).
+add_hosts() { # add_hosts PODMAN_OUT
+	awk 'p=="--add-host"{print} {p=$0}' "$1"
+}
+
 @test "open baseline mounts" {
 	# Given an adopted project without pi-jail.conf, when opening its workspace,
 	# then the initialized jj config and fixed mounts are present.
@@ -98,4 +103,38 @@ EOF
 		"$(grep -c 'no-such-src' "$T/miss/stderr")"
 	assert_equals "missing src error names global section" "1" \
 		"$(grep -Fc 'pi-jail.conf [volumes]' "$T/miss/stderr")"
+}
+
+@test "open hosts section maps names inside the jail" {
+	# Given [hosts] entries (a loopback alias and a literal IP), when opening a workspace,
+	# then --add-host flags land in config order, the alias is substituted for the pasta
+	# loopback constant, and the fixed host.containers.internal mapping still applies.
+	out="$T/hosts.out"
+	mkproj "$T/hosts" "$out"
+	cat >"$T/hosts/pi-jail.conf" <<EOF
+[hosts]
+api.crc.testing:host.containers.internal
+other.example:10.0.0.9
+EOF
+	( cd "$T/hosts" && HOME="$PWD/home" XDG_CONFIG_HOME="$PWD/cfg" PATH="$PWD/bin:$PATH" \
+		"$BATS_TEST_DIRNAME/../pj" open foo ) >/dev/null 2>&1
+	assert_equals "configured hosts keep order, substitute alias, keep fixed mapping" \
+		"host.containers.internal:169.254.1.3
+api.crc.testing:169.254.1.3
+other.example:10.0.0.9" "$(add_hosts "$out")"
+}
+
+@test "open dies on malformed hosts entry" {
+	# Given a stored [hosts] entry without a name:addr shape, when opening a workspace,
+	# then pj dies naming the bad entry instead of passing a broken --add-host to podman.
+	out="$T/badhost.out"
+	mkproj "$T/badhost" "$out"
+	printf '[hosts]\nnocolonhere\n' >"$T/badhost/pi-jail.conf"
+	exit_status=0
+	( cd "$T/badhost" && HOME="$PWD/home" XDG_CONFIG_HOME="$PWD/cfg" PATH="$PWD/bin:$PATH" \
+		"$BATS_TEST_DIRNAME/../pj" open foo ) >"$T/badhost/stdout" 2>"$T/badhost/stderr" || exit_status=$?
+	assert_equals "malformed hosts entry exit code" "1" "$exit_status"
+	assert_equals "malformed hosts entry never runs podman" "0" "$([ -e "$out" ] && wc -l <"$out" || echo 0)"
+	assert_equals "malformed hosts entry error names the entry" "1" \
+		"$(grep -Fc 'nocolonhere' "$T/badhost/stderr")"
 }

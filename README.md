@@ -51,10 +51,10 @@ workspace, and from `ws/`, `pj open mytask` resolves the same as from the root.
 - `pj drop [--force] <name>` - remove a workspace; refuses while it has unlanded work in its working copy (`--force`
   overrides; the working copy is snapshotted into a commit before removal either way). Does not remove project config.
 - `pj config` - print project-wide volumes only
-- `pj config set [-v <src>:<dst>[:<opts>]]... [-e <NAME>=<value>]... [-p <dir>[:<dir>...]]...` - replace selected config
-  sections
-- `pj config add [-v <src>:<dst>[:<opts>]]... [-e <NAME>=<value>]... [-p <dir>[:<dir>...]]...` - append to selected
-  sections
+- `pj config set [-v <src>:<dst>[:<opts>]]... [-e <NAME>=<value>]... [-p <dir>[:<dir>...]]... [-H <name>:<addr>]...` -
+  replace selected config sections
+- `pj config add [-v <src>:<dst>[:<opts>]]... [-e <NAME>=<value>]... [-p <dir>[:<dir>...]]... [-H <name>:<addr>]...` -
+  append to selected sections
 - `pj uninit [--force]` - remove every workspace and restore a plain full checkout at the repo root, advanced to the
   workspaces' landed work (merged when several diverged); refuses while any workspace has unlanded work (`--force`
   overrides; the working copies are snapshotted and kept either way). `shared/` is left behind - `rm -rf shared` once
@@ -141,8 +141,8 @@ blocks access.
 
 ## Project environment
 
-The same host-owned `pi-jail.conf` supports project-wide `[env]`, `[path-prepend]`, and `[volumes]` sections, shared by
-`pj open` and `pj debug`. For example:
+The same host-owned `pi-jail.conf` supports project-wide `[env]`, `[path-prepend]`, `[volumes]`, and `[hosts]`
+sections, shared by `pj open` and `pj debug`. For example:
 
 ```
 [env]
@@ -182,12 +182,37 @@ serialized.
 Keep `pi-jail.conf` untracked, host-owned, and outside the jail; keep pi-jail-specific setup/instructions out of
 downstream VCS. Keep user-wide `~/.config/pi-jail/jail.env` for gateway virtual keys.
 
+## Project host mappings
+
+`pj config add -H <name>:<addr>` (long `--host`) appends a line to the project's `pi-jail.conf` under a new
+`[hosts]` section. Every jail of the project - `pj open`, `pj exec`, `pj debug` - then passes one Podman
+`--add-host <name>:<addr>` per entry, in config order:
+
+```
+pj config add -H db.internal:10.0.0.5 -H api.crc.testing:host.containers.internal
+pj open mytask
+```
+
+`<addr>` is either a literal IP (v4 or v6, validated by Podman at container start) or the symbolic word
+`host.containers.internal`. That name is the one constant every jail already defines: `pj` maps the host's loopback
+to the fixed link-local address `169.254.1.3` (`pasta --map-host-loopback`) and repoints `host.containers.internal`
+there, so the name always means "the host, as reachable from the jail". Using it as `<addr>` in a `[hosts]` entry
+pins a name to the host loopback without spelling out the IP.
+
+Podman copies the host's `/etc/hosts` into every jail; `[hosts]` entries are added before that copy, and the first
+match in `/etc/hosts` wins. A `[hosts]` entry therefore shadows a same-name entry the host already resolves - the
+fix for names like `api.crc.testing` that the host binds to `127.0.0.1`, which inside the jail would otherwise
+resolve to the jail itself. There are no wildcards: each name needs its own entry. `pj config add` never drops
+existing `[hosts]` entries (merge semantics, like the other sections), and a malformed stored entry fails loudly at
+jail start.
+
 ## Tool recipes
 
 A recipe is an executable script that adopts a host tool into a project's jail - it discovers the tool on the host,
-writes the project config via `pj config add` (volumes, `[env]`, `[path-prepend]`), and can verify the result inside a
-workspace's jail. Recipes are host-side: they configure the jail, they never run inside it. The repository ships them in
-`recipes/`; copy the ones you want to `~/.config/pi-jail/recipes/` (same model as copying `pj` to your `PATH`).
+writes the project config via `pj config add` (volumes, `[env]`, `[path-prepend]`, `[hosts]`), and can verify the
+result inside a workspace's jail. Recipes are host-side: they configure the jail, they never run inside it. The
+repository ships them in `recipes/`; copy the ones you want to `~/.config/pi-jail/recipes/` (same model as copying
+`pj` to your `PATH`).
 
 ```
 pj inject            # list recipes found in ~/.config/pi-jail/recipes
@@ -226,6 +251,24 @@ remain per-workspace by design, so concurrent builds and test runs in different 
 each other on cargo's target-dir lock. The recipe requires a rustup on the host (a plain distro rustc/cargo pair without
 rustup is adopted with a private, non-shared registry instead), refuses mutable version-manager alias paths, and asks
 before writing.
+
+The shipped `crc` recipe adopts the host's `oc` for working against a local OpenShift Local (CRC) cluster. It
+takes `oc` from CRC's own bundle at `~/.crc/bin/oc/oc` - the version CRC manages for the cluster it runs - falling
+back to the host `PATH` only when the bundle is absent, requires a native Linux ELF binary, and mounts it read-only at
+`/opt/oc/oc` with `/opt/oc` prepended to the jail `PATH`. It composes a kubeconfig from CRC's own state only -
+`~/.crc/machines/crc/kubeconfig`, minified to the `crc-admin`/`kubeadmin` context - never from `~/.kube/config` -
+and prepares it once into the user-wide tool store `~/.local/share/pi-jail/tools/crc` (the same store model as the
+yamllint recipe). Every adopting project mounts that store read-only at `/home/.kube`: inside the jail that is
+`$HOME/.kube/config`, `oc`'s default lookup, so no `KUBECONFIG` env is needed, and the read-only mount makes
+`oc login`/`oc config` fail by design inside the jail - the store is the only writer. The project itself receives
+only `pi-jail.conf` entries (the `oc` mount, the `PATH` prepend, the store mount, and the `[hosts]` mapping
+`api.crc.testing:host.containers.internal`, so the kubeconfig's server URL `https://api.crc.testing:6443` resolves
+to the host loopback inside the jail - see [Project host mappings](#project-host-mappings)): removing those entries
+uninstalls the recipe from the project. Adopting further projects reuses the prepared store and needs no running
+cluster; after recreating the CRC VM delete the store directory and rerun the recipe to recompose, since the
+`kubeadmin` credentials change with every fresh cluster. App routes (`*.apps-crc.testing`) are not covered: each
+route name needs its own `pj config add -H` entry, e.g.
+`console-openshift-console.apps-crc.testing:host.containers.internal`.
 
 Some tools cannot be adopted from the host at all - Python tools like yamllint are bound to their interpreter's
 site-packages, so a host binary mount would not run in the jail. The shipped `yamllint` recipe instead prepares a
